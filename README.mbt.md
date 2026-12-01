@@ -192,7 +192,9 @@ the value at the end; `--json` prints `{"result", "prints"}` instead. No
 runtime is needed: QuickJS is compiled into the binary, which grows by about a
 megabyte. Every configured server is started up front, because a program
 chooses its servers at run time; a server that fails to start only makes its
-own calls fail.
+own calls fail. `Ctrl-C` stops a script that never returns, printing
+`interrupted` and exiting 130; a tool call that is already in flight finishes
+or times out first.
 
 Each server is started once per script and reused for every line that targets
 it. A failing call stops the script with a non-zero exit and is never

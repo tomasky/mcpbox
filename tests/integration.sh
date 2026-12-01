@@ -67,6 +67,19 @@ try {
 return base.count + 1;
 JS
 
+# Ctrl-C must stop a script that never returns, and report it as SIGINT did.
+"$BIN" code --js -q --stdio "python3 tests/fixtures/echo_server.py" \
+  -e 'while (true) {}' &
+LOOP=$!
+sleep 1
+kill -INT "$LOOP"
+STATUS=0
+wait "$LOOP" || STATUS=$?
+if [ "$STATUS" -ne 130 ]; then
+  echo "error: an interrupted script exited $STATUS, expected 130" >&2
+  exit 1
+fi
+
 # A JavaScript failure the script does not catch must still exit nonzero.
 if "$BIN" code --js -q --stdio "python3 tests/fixtures/echo_server.py" \
   -e 'throw new Error("expected failure");' 2>/dev/null; then

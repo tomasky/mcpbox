@@ -295,11 +295,21 @@ async fn js_loop(
     error => return Err(error_text(error))
   }
   js_eval(context, wrapper, "script") catch {
-    error => return Err(error_text(error))
+    error =>
+      return Err(
+        if mcpbox_js_interrupted() != 0 {
+          "interrupted"
+        } else {
+          error_text(error)
+        },
+      )
   }
   let mut calls = 0
   let mut finished = false
   while !finished {
+    if mcpbox_js_interrupted() != 0 {
+      return Err("interrupted")
+    }
     // A delivered call wakes promise jobs; settle them before asking for more.
     while runtime.is_job_pending() {
       let _ = runtime.execute_pending_job()
@@ -367,11 +377,14 @@ async fn run_js_script(
   runtime.set_memory_limit(268435456UL)
   runtime.set_max_stack_size(8388608UL)
   let context = @quickjs.Context::new(runtime)
+  // Ctrl-C has to reach the engine, or a script in a loop runs forever.
+  mcpbox_js_watch(runtime)
   let outcome = js_loop(
     context, runtime, script, sessions, tools_cache, unavailable, opts, prints,
   ) catch {
     error => Err(error_text(error))
   }
+  mcpbox_js_unwatch(runtime)
   context.destroy()
   runtime.destroy()
   match outcome {

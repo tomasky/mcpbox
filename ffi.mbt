@@ -22,3 +22,18 @@ extern "C" fn mcpbox_close_fd(fd : Int32) -> Unit = "mcpbox_close_fd"
 
 ///|
 extern "C" fn mcpbox_signal_child(pid : Int32, signal_number : Int32) -> Unit = "mcpbox_signal_child"
+
+///|
+/// Let the embedded JavaScript engine see SIGINT, so a script that never
+/// returns can still be stopped. Installed only while a script runs.
+#borrow(runtime)
+extern "C" fn mcpbox_js_watch(runtime : @quickjs.Runtime) -> Unit = "mcpbox_js_watch"
+
+///|
+/// Stop watching for SIGINT and restore the previous handler.
+#borrow(runtime)
+extern "C" fn mcpbox_js_unwatch(runtime : @quickjs.Runtime) -> Unit = "mcpbox_js_unwatch"
+
+///|
+/// Whether SIGINT arrived while a script was running.
+extern "C" fn mcpbox_js_interrupted() -> Int32 = "mcpbox_js_interrupted"

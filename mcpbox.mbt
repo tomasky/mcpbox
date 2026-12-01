@@ -15,10 +15,18 @@ pub async fn main_cli() -> Unit {
     0
   } catch {
     error => {
-      @stdio.stderr.write("mcpbox: \{error_text(error)}\n") catch {
+      // A stopped script is not a failed script: report the interruption the
+      // way a shell reports Ctrl-C, with 128 + SIGINT.
+      let interrupted = mcpbox_js_interrupted() != 0
+      let message = if interrupted { "interrupted" } else { error_text(error) }
+      @stdio.stderr.write("mcpbox: \{message}\n") catch {
         _ => ()
       }
-      1
+      if interrupted {
+        130
+      } else {
+        1
+      }
     }
   }
   mcpbox_exit(code)
