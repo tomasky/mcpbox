@@ -72,9 +72,9 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
   `--no-docs` for bare signatures.
 - **Optional keep-alive.** `-b` keeps initialized sessions in a background
   process, avoiding repeated stdio server startup.
-- **Code mode.** Compose several tool calls in one short script and print
-  only the value you need, instead of round-tripping every intermediate
-  result through whoever is driving the CLI.
+- **Code mode.** Compose several tool calls in one short line script, or in
+  JavaScript with `--js`, and print only the value you need, instead of
+  round-tripping every intermediate result through whoever is driving the CLI.
 - **Stable JSON.** `--json` produces output meant to be parsed, while the
   default is meant to be read.
 - **Real exit codes.** A failed call exits non-zero, so a script or an agent can
@@ -162,6 +162,11 @@ instead of every JSON schema:
 mcpbox code --types context7
 ```
 
+Each server is started once per script and reused for every line that targets
+it. A failing call stops the script with a non-zero exit and is never
+retried. Scripts run one-shot: `code` opens its own sessions rather than
+using the keep-alive service.
+
 ### JavaScript
 
 When a line script is too small a language, `--js` runs a real JavaScript
@@ -196,10 +201,9 @@ own calls fail. `Ctrl-C` stops a script that never returns, printing
 `interrupted` and exiting 130; a tool call that is already in flight finishes
 or times out first.
 
-Each server is started once per script and reused for every line that targets
-it. A failing call stops the script with a non-zero exit and is never
-retried. Scripts run one-shot: `code` opens its own sessions rather than
-using the keep-alive service.
+`await` every call whose result or failure you care about: a call you drop
+still runs, but its rejection has nowhere to land and nothing is reported.
+One script may make 10000 calls, and the engine is limited to 256 MB.
 
 ## Documentation and startup
 

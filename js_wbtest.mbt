@@ -129,9 +129,48 @@ async test "an uncaught failure stops the script" {
 }
 
 ///|
+async test "call rejects arguments that are not an object" {
+  let value = js_run_alone(
+    "try { await call('nope.tool', 'text'); } catch (e) { return e.message; }",
+    [],
+  )
+  assert_eq(
+    value.stringify(),
+    "\"call arguments must be an object, not string\"",
+  )
+}
+
+///|
+async test "call accepts a missing or null argument object" {
+  let value = js_run_alone(
+    "try { await call('nope.tool', null); } catch (e) { return e.message; }",
+    [],
+  )
+  assert_eq(value.stringify(), "\"no server named 'nope'\"")
+}
+
+///|
+async test "console output keeps non-ASCII text" {
+  let prints : Array[Json] = []
+  let value = js_run_alone(
+    "console.log('héllo', '中文', '😀'); return '中文';", prints,
+  )
+  assert_eq(prints.length(), 1)
+  assert_eq(prints[0], Json::string("héllo 中文 😀"))
+  assert_eq(value.stringify(), "\"中文\"")
+}
+
+///|
 async test "a syntax error is reported with the engine's message" {
   let message = js_error_text("var x = ;")
   assert_true(message.contains("SyntaxError"))
+}
+
+///|
+async test "runaway recursion is reported, not a crash" {
+  let message = js_error_text("function f(){ return f(); } f();")
+  assert_true(message.contains("stack overflow"))
+  assert_true(message.contains("more frames"))
 }
 
 ///|

@@ -68,11 +68,22 @@ return base.count + 1;
 JS
 
 # Ctrl-C must stop a script that never returns, and report it as SIGINT did.
+# The wait is bounded so a regression fails the check instead of hanging it.
 "$BIN" code --js -q --stdio "python3 tests/fixtures/echo_server.py" \
-  -e 'while (true) {}' &
+  -e 'while (true) {}' >/dev/null 2>&1 &
 LOOP=$!
 sleep 1
-kill -INT "$LOOP"
+kill -INT "$LOOP" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$LOOP" 2>/dev/null || break
+  sleep 0.5
+done
+if kill -0 "$LOOP" 2>/dev/null; then
+  kill -9 "$LOOP" 2>/dev/null || true
+  wait "$LOOP" 2>/dev/null || true
+  echo "error: Ctrl-C did not stop a running script" >&2
+  exit 1
+fi
 STATUS=0
 wait "$LOOP" || STATUS=$?
 if [ "$STATUS" -ne 130 ]; then

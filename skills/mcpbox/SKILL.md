@@ -97,7 +97,8 @@ for (var i = 0; i < libs.length; i++) {
 failure, so `try`/`catch` works. `console.log` prints as it runs, `return v`
 prints the final value, and `--json` gives `{"result", "prints"}`. QuickJS is
 built into the binary, so no runtime is required; every configured server is
-started up front.
+started up front. `await` every call you depend on: a call you drop still runs,
+but a failure from it is not reported. One script may make 10000 calls.
 
 ## Keep servers warm
 

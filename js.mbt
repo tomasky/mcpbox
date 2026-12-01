@@ -10,13 +10,14 @@
 /// QuickJS is synchronous, so every MCP call is a host round trip: the prelude
 /// turns `await call("server.tool", args)` into a queued request, this file
 /// answers it with a real call and writes the answer back into the same heap.
-/// Nothing but `eval`, `JSON.parse` and `JSON.stringify` crosses the boundary,
-/// so no C glue is involved.
+/// Nothing but `eval`, `JSON.parse` and `JSON.stringify` crosses the boundary.
+/// The only native glue is the SIGINT hook in `stub.c`, which exists because
+/// QuickJS can otherwise never be told to stop.
 
 ///|
-/// How many tool calls one script may make before mcpbox stops it. The engine
-/// cannot be interrupted mid-statement, but a runaway script that keeps calling
-/// tools is a runaway the host can refuse to feed.
+/// How many tool calls one script may make before mcpbox stops it. Ctrl-C
+/// already stops a runaway loop, but a script that keeps calling tools forever
+/// is also refused once it reaches this many.
 let js_max_calls : Int32 = 10000
 
 ///|
@@ -43,10 +44,17 @@ let js_prelude : String =
   #|}
   #|var console = { log: __log, info: __log, warn: __log, error: __log, debug: __log };
   #|function call(name, args) {
+  #|  if (typeof name !== "string") {
+  #|    throw new TypeError("call expects a tool name string, not " + typeof name);
+  #|  }
+  #|  if (args !== undefined && args !== null && typeof args !== "object") {
+  #|    throw new TypeError("call arguments must be an object, not " + typeof args);
+  #|  }
+  #|  var arguments_ = args === undefined || args === null ? {} : args;
   #|  return new Promise(function (resolve, reject) {
   #|    var id = ++__id;
   #|    __res[id] = { resolve: resolve, reject: reject };
-  #|    __q.push({ id: id, name: name, args: args === undefined ? {} : args });
+  #|    __q.push({ id: id, name: name, args: arguments_ });
   #|  });
   #|}
   #|function __next() { return __q.length ? JSON.stringify(__q.shift()) : ""; }
@@ -66,7 +74,16 @@ let js_prelude : String =
   #|  var head = (e.name || "Error") + (e.message ? ": " + e.message : "");
   #|  var stack = e.stack || "";
   #|  if (stack.indexOf(head) === 0) stack = stack.slice(head.length);
-  #|  return stack.trim() === "" ? head : head + "\n" + stack.trim();
+  #|  stack = stack.trim();
+  #|  if (stack === "") return head;
+  #|  var frames = stack.split("\n");
+  #|  if (frames[0].charAt(0) !== " ") frames[0] = "    " + frames[0];
+  #|  if (frames.length > 10) {
+  #|    var extra = frames.length - 10;
+  #|    frames = frames.slice(0, 10);
+  #|    frames.push("    ... " + extra + " more frames");
+  #|  }
+  #|  return head + "\n" + frames.join("\n");
   #|}
   #|function __takeOutput() { return JSON.stringify(__out.splice(0, __out.length)); }
 
@@ -311,8 +328,19 @@ async fn js_loop(
       return Err("interrupted")
     }
     // A delivered call wakes promise jobs; settle them before asking for more.
+    // A job that throws comes back as an exception rather than a return value,
+    // so an uncaught `throw` inside `.then()` is reported instead of vanishing.
     while runtime.is_job_pending() {
-      let _ = runtime.execute_pending_job()
+      if runtime.execute_pending_job() < 0 {
+        let message = context.exception_message()
+        return Err(
+          if mcpbox_js_interrupted() != 0 {
+            "interrupted"
+          } else {
+            message
+          },
+        )
+      }
     }
     js_flush_output(context, opts, prints) catch {
       error => return Err(error_text(error))
@@ -375,7 +403,7 @@ async fn run_js_script(
 ) -> Json raise Error {
   let runtime = @quickjs.Runtime::new()
   runtime.set_memory_limit(268435456UL)
-  runtime.set_max_stack_size(8388608UL)
+  runtime.set_max_stack_size(1048576UL)
   let context = @quickjs.Context::new(runtime)
   // Ctrl-C has to reach the engine, or a script in a loop runs forever.
   mcpbox_js_watch(runtime)
