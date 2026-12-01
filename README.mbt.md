@@ -147,6 +147,12 @@ stays an array); inside a longer value it is interpolated as text, so
 `query="effect in $lib.name"` reads naturally and `count=$n.count` still passes
 a number. `$$` writes a literal `$`.
 
+A variable name is letters, digits and `_`, and a binding or loop variable must
+start with a letter or `_`. A field after the dot may also contain `-`, because
+server keys do: `$result.library-id` reads one field, so `$result.b-c` is the
+field `b-c`, not `$result.b` followed by `-c`. Raw JSON may contain spaces, so
+`meta:={"a": 1}` is one argument.
+
 A variable holds the unwrapped result: `structuredContent` when the server
 sent it, otherwise a single JSON text block, otherwise the text. The last
 call's value is printed, and a `$name` line prints once per loop iteration;

@@ -45,14 +45,21 @@ priv struct CodeStep {
 }
 
 ///|
-/// Whether a character may appear in a variable or field name. Tool names
-/// routinely contain `-`, so it is allowed on both sides of the dot.
-fn is_code_name_char(c : Char) -> Bool {
+/// Whether a character may appear in a variable name. `-` is not one: a
+/// reference is usually embedded in text (`"$x-$y"`), so a dash after a name
+/// belongs to the text, not to the name.
+fn is_code_var_char(c : Char) -> Bool {
   (c >= 'a' && c <= 'z') ||
   (c >= 'A' && c <= 'Z') ||
   (c >= '0' && c <= '9') ||
-  c == '_' ||
-  c == '-'
+  c == '_'
+}
+
+///|
+/// Whether a character may appear in a field name after a dot. Server results
+/// routinely use `-` in keys (`library-id`), so a field may contain one.
+fn is_code_field_char(c : Char) -> Bool {
+  is_code_var_char(c) || c == '-'
 }
 
 ///|
@@ -67,7 +74,7 @@ fn scan_code_path(
 ) -> (String, Array[CodePath], Int32) raise McpError {
   let name = StringBuilder()
   let mut i = start + 1
-  while i < chars.length() && is_code_name_char(chars[i]) {
+  while i < chars.length() && is_code_var_char(chars[i]) {
     name.write_char(chars[i])
     i += 1
   }
@@ -80,7 +87,7 @@ fn scan_code_path(
     if chars[i] == '.' {
       i += 1
       let field = StringBuilder()
-      while i < chars.length() && is_code_name_char(chars[i]) {
+      while i < chars.length() && is_code_field_char(chars[i]) {
         field.write_char(chars[i])
         i += 1
       }
@@ -203,7 +210,7 @@ fn is_code_whole_ref(text : String) -> Bool raise McpError {
     return false
   }
   let chars = text.to_array()
-  if !is_code_name_char(chars[1]) {
+  if !is_code_var_char(chars[1]) {
     return false
   }
   let (_, _, next) = scan_code_path(chars, 0, text)
@@ -227,7 +234,7 @@ fn interpolate_code_value(
       i += 2
     } else if chars[i] == '$' &&
       i + 1 < chars.length() &&
-      is_code_name_char(chars[i + 1]) {
+      is_code_var_char(chars[i + 1]) {
       let (name, paths, next) = scan_code_path(chars, i, text)
       out.write_string(render_code_value(resolve_code_path(vars, name, paths)))
       i = next
@@ -306,6 +313,9 @@ fn code_target(text : String) -> (String, String) raise McpError {
 /// survives; `strip_code_quotes` removes the outer quotes of a plain value.
 /// A quote that is never closed is an error: otherwise `name="a b` would be
 /// sent with the quote as part of the value.
+///
+/// Inside a `key:=<json>` value, whitespace does not split the token while a
+/// bracket is open, so the natural spelling `meta:={"a": 1}` works.
 fn code_tokens(line : String) -> Array[String] raise McpError {
   let tokens : Array[String] = []
   let current = StringBuilder()
@@ -314,6 +324,9 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
   let mut in_quote = false
   let mut quote_char : Char = '"'
   let mut has_content = false
+  let mut previous : Char = '\u{0}'
+  let mut raw_json = false
+  let mut depth = 0
   while i < chars.length() {
     let c = chars[i]
     if in_quote {
@@ -326,16 +339,26 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
       in_quote = true
       quote_char = c
       has_content = true
-    } else if c == ' ' || c == '\t' {
+    } else if (c == ' ' || c == '\t') && !(raw_json && depth > 0) {
       if has_content {
         tokens.push(current.to_string())
         current.reset()
         has_content = false
+        raw_json = false
+        depth = 0
       }
     } else {
       current.write_char(c)
       has_content = true
+      if c == '=' && previous == ':' {
+        raw_json = true
+      } else if raw_json && (c == '{' || c == '[') {
+        depth += 1
+      } else if raw_json && (c == '}' || c == ']') && depth > 0 {
+        depth -= 1
+      }
     }
+    previous = c
     i += 1
   }
   if in_quote {
@@ -365,7 +388,7 @@ fn is_code_name(text : String) -> Bool {
     return false
   }
   for c in chars {
-    if !is_code_name_char(c) {
+    if !is_code_var_char(c) {
       return false
     }
   }
@@ -1043,7 +1066,7 @@ fn code_help_text() -> String {
     "  key=\"a $name b\"   interpolate a reference inside a value; $$ writes $\n",
   )
   out.write_string(
-    "  key:=<json>       raw JSON, exactly as with `mcpbox call`\n",
+    "  key:=<json>       raw JSON; spaces are fine (meta:={\"a\": 1})\n",
   )
   out.write_string(
     "  Values without $ are coerced through the tool schema, so count=5 is a\n",

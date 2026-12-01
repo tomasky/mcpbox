@@ -40,6 +40,41 @@ test "code script parses calls, bindings and references" {
 }
 
 ///|
+test "a raw JSON argument may contain spaces" {
+  let step = parse_code_script(
+    "r = s.t meta:={\"library-id\": 7, \"n\": {\"k\": \"v\"}} tags:=[\"a\", \"b\"]",
+  )
+  match step[0].kind {
+    Call(_, _, _, pairs) => {
+      assert_eq(pairs.length(), 2)
+      assert_eq(pairs[0], "meta:={\"library-id\": 7, \"n\": {\"k\": \"v\"}}")
+      assert_eq(pairs[1], "tags:=[\"a\", \"b\"]")
+    }
+    Show(_) | For(_, _) | End => assert_true(false)
+  }
+}
+
+///|
+test "a variable name ends at a dash, a field name does not" {
+  let vars = code_test_vars()
+  vars["tag"] = Json::string("p")
+  assert_eq(interpolate_code_value(vars, "$tag-1"), "p-1")
+  vars["docs"] = parse_jsonc("{\"library-id\": \"react\"}")
+  assert_eq(resolve_code_ref(vars, "$docs.library-id").stringify(), "\"react\"")
+}
+
+///|
+test "a loop variable may not contain a dash" {
+  let rejected = try {
+    ignore(parse_code_script("for x-y in $libs\n$\nend\n"))
+    false
+  } catch {
+    McpError(_) => true
+  }
+  assert_true(rejected)
+}
+
+///|
 test "code script errors name the line" {
   let message = try {
     ignore(parse_code_script("ok = context7.search\nbad line here\n"))

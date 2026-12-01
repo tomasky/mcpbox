@@ -74,7 +74,10 @@ end
 prints it. `for name in $list` … `end` repeats the lines between them once per
 array item. Arguments are coerced exactly as with `call`, and quoting works as
 in a shell; a `$ref` that is only part of a value interpolates as text
-(`query="effect in $lib.name"`), and `$$` writes a literal `$`. The last
+(`query="effect in $lib.name"`), and `$$` writes a literal `$`. Names use
+letters, digits and `_`; a field after the dot may contain `-`
+(`$r.library-id`), so `$r.b-c` is one field. `key:=<json>` may contain spaces
+(`meta:={"a": 1}`). The last
 call's value is printed unless a `$name` line prints explicitly (once per
 iteration); `--json` returns `{"result", "prints", "bindings"}`. A failing
 call stops the script and exits nonzero: never re-run a script that may

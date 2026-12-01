@@ -85,7 +85,15 @@ let js_prelude : String =
   #|  }
   #|  return head + "\n" + frames.join("\n");
   #|}
-  #|function __takeOutput() { return JSON.stringify(__out.splice(0, __out.length)); }
+  #|var __outPos = 0;
+  #|function __takeOutput() {
+  #|  if (__outPos >= __out.length) return null;
+  #|  var line = __out[__outPos];
+  #|  __out[__outPos] = undefined;
+  #|  __outPos++;
+  #|  if (__outPos >= 1024) { __out = __out.slice(__outPos); __outPos = 0; }
+  #|  return line;
+  #|}
 
 ///|
 /// Evaluate `source` for its effect. A JavaScript exception becomes an
@@ -265,28 +273,44 @@ async fn js_call_outcome(
 }
 
 ///|
+/// Take the next console line, or `None` when the buffer is empty. Lines come
+/// back as strings rather than as JSON: a lone surrogate in the output would
+/// make a JSON round trip fail, and losing every line is worse than losing the
+/// half of a surrogate pair.
+fn js_next_line(context : @quickjs.Context) -> String? raise Error {
+  let value = context.eval("__takeOutput()", filename="mcpbox:output")
+  if value.is_exception() {
+    let message = context.exception_message()
+    value.destroy()
+    raise fail(message)
+  }
+  if value.is_null() {
+    value.destroy()
+    return None
+  }
+  let text = value.to_string_lossy(context)
+  value.destroy()
+  Some(text)
+}
+
+///|
 /// Drain the console buffer, printing each line (or collecting it for `--json`).
 async fn js_flush_output(
   context : @quickjs.Context,
   opts : Options,
   prints : Array[Json],
 ) -> Unit raise Error {
-  let text = js_text(context, "__takeOutput()", "mcpbox:output")
-  let lines = @json.parse(text) catch { _ => (null : Json) }
-  match lines {
-    Array(items) =>
-      for item in items {
-        match item {
-          String(line) =>
-            if opts.json {
-              prints.push(Json::string(line))
-            } else {
-              print_line(line)
-            }
-          _ => ()
+  let mut more = true
+  while more {
+    match js_next_line(context) {
+      Some(line) =>
+        if opts.json {
+          prints.push(Json::string(line))
+        } else {
+          print_line(line)
         }
-      }
-    _ => ()
+      None => more = false
+    }
   }
 }
 
@@ -305,9 +329,11 @@ async fn js_loop(
   opts : Options,
   prints : Array[Json],
 ) -> Result[Json, String] {
+  // The script sits on its own line inside the wrapper, or a trailing `//`
+  // comment would comment out the closing braces.
   let wrapper = "(async function(){ try { __result = await (async function(){" +
     script +
-    "})(); } catch (e) { __err = __describe(e); } __done = true; })()"
+    "\n})(); } catch (e) { __err = __describe(e); } __done = true; })()"
   js_eval(context, js_prelude, "mcpbox:prelude") catch {
     error => return Err(error_text(error))
   }
