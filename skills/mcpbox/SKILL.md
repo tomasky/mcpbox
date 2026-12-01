@@ -47,6 +47,58 @@ Use `--raw` for text content only or `--json` for a structured MCP result. Use
 blindly retry a side-effecting call after a timeout or a disconnected daemon:
 it may already have executed.
 
+## Compose calls with code mode
+
+When a task needs several related calls, run a script instead of one command
+per step: intermediate results stay in mcpbox instead of coming back into
+context. Load the typed API first with
+
+```sh
+mcpbox code --types ct7
+```
+
+and then run one statement per line:
+
+```sh
+mcpbox code -e '
+libs = ct7.resolve-library-id libraryName=react query="React hooks docs"
+for lib in $libs
+  docs = ct7.query-docs libraryId=$lib.id query="useEffect cleanup"
+  $docs.content[0].text
+end
+'
+```
+
+`name = server.tool key=value ...` binds the unwrapped result;
+`$name.path` (including `[0]` indexes) feeds it into a later argument or
+prints it. `for name in $list` … `end` repeats the lines between them once per
+array item. Arguments are coerced exactly as with `call`, and quoting works as
+in a shell; a `$ref` that is only part of a value interpolates as text
+(`query="effect in $lib.name"`), and `$$` writes a literal `$`. The last
+call's value is printed unless a `$name` line prints explicitly (once per
+iteration); `--json` returns `{"result", "prints", "bindings"}`. A failing
+call stops the script and exits nonzero: never re-run a script that may
+already have performed side effects.
+
+For anything the line syntax cannot express — branching, objects, string
+handling — pass `--js` and write JavaScript against the same tools:
+
+```sh
+mcpbox code --js -e '
+var libs = await call("ct7.resolve-library-id", { libraryName: "react", query: "hooks" });
+for (var i = 0; i < libs.length; i++) {
+  var docs = await call("ct7.query-docs", { libraryId: libs[i].id, query: "useEffect" });
+  console.log(docs.content[0].text);
+}
+'
+```
+
+`call("server.tool", args)` resolves to the unwrapped result and rejects on
+failure, so `try`/`catch` works. `console.log` prints as it runs, `return v`
+prints the final value, and `--json` gives `{"result", "prints"}`. QuickJS is
+built into the binary, so no runtime is required; every configured server is
+started up front.
+
 ## Keep servers warm
 
 ```sh

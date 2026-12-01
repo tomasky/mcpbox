@@ -9,7 +9,7 @@
 
 name = "kupas/mcpbox"
 
-version = "0.2.2"
+version = "0.3.0"
 
 readme = "README.mbt.md"
 
@@ -31,6 +31,7 @@ description = "A self-contained MCP client CLI for discovering and calling Model
 preferred_target = "native"
 
 import {
-  "moonbitlang/async@0.22.9",
-  "moonbitlang/x@0.5.7",
+  "moonbitlang/async@0.22.11",
+  "moonbitlang/x@0.5.9",
+  "justjavac/quickjs@0.2.0",
 }

@@ -12,6 +12,7 @@ import {
   "moonbitlang/async/stdio",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/x/path",
+  "justjavac/quickjs",
 }
 
 supported_targets = "+native"

@@ -14,6 +14,9 @@ priv struct Options {
   mut quiet : Bool
   mut help : Bool
   mut timeout_ms : Int32
+  mut types : Bool
+  mut js : Bool
+  mut code_source : String?
   mut http_url : String?
   mut sse_url : String?
   mut stdio : String?
@@ -126,6 +129,9 @@ fn parse_options(args : Array[String]) -> Options raise McpError {
     quiet: false,
     help: false,
     timeout_ms: 30000,
+    types: false,
+    js: false,
+    code_source: None,
     http_url: None,
     sse_url: None,
     stdio: None,
@@ -161,6 +167,21 @@ fn parse_options(args : Array[String]) -> Options raise McpError {
       i += 1
     } else if arg == "--quiet" || arg == "-q" {
       opts.quiet = true
+      i += 1
+    } else if arg == "--types" {
+      opts.types = true
+      i += 1
+    } else if arg == "--js" {
+      opts.js = true
+      i += 1
+    } else if arg == "-e" || arg == "--code" {
+      if i + 1 >= args.length() {
+        raise fail("\{arg} needs a script")
+      }
+      opts.code_source = Some(args[i + 1])
+      i += 2
+    } else if arg.has_prefix("--code=") {
+      opts.code_source = Some(arg[7:].to_owned())
       i += 1
     } else if arg == "--timeout" {
       if i + 1 >= args.length() {
@@ -662,6 +683,7 @@ pub async fn run(args : Array[String]) -> Unit raise Error {
     "help" | "--help" | "-h" => print_line(help_text())
     "list" | "ls" | "tools" => cmd_list(rest)
     "call" => cmd_call(rest)
+    "code" => cmd_code(rest)
     "config" => cmd_config(rest)
     "stop" => cmd_stop(rest)
     "__daemon" => daemon_main()
@@ -685,6 +707,12 @@ pub fn help_text() -> String {
   )
   out.write_string(
     "  call <server>.<tool> [args]    call a tool; args are key=value pairs\n",
+  )
+  out.write_string(
+    "  code [--types] [file|-]        run a code-mode script composing calls\n",
+  )
+  out.write_string(
+    "  code --js [file|-]             run a JavaScript program against the tools\n",
   )
   out.write_string(
     "  config [filter ...]            show config files and resolved servers\n",
@@ -711,6 +739,13 @@ pub fn help_text() -> String {
   out.write_string("  --raw                  text content only, for call\n")
   out.write_string(
     "  --timeout <seconds>    per-request timeout (default 30)\n",
+  )
+  out.write_string("  -e, --code <script>    run an inline code-mode script\n")
+  out.write_string(
+    "  --types                print the code-mode TypeScript tool API\n",
+  )
+  out.write_string(
+    "  --js                   run the code-mode script as JavaScript\n",
   )
   out.write_string(
     "  --http-url <url>       call an ad-hoc Streamable HTTP server\n",

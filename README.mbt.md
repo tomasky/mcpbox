@@ -72,6 +72,9 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
   `--no-docs` for bare signatures.
 - **Optional keep-alive.** `-b` keeps initialized sessions in a background
   process, avoiding repeated stdio server startup.
+- **Code mode.** Compose several tool calls in one short script and print
+  only the value you need, instead of round-tripping every intermediate
+  result through whoever is driving the CLI.
 - **Stable JSON.** `--json` produces output meant to be parsed, while the
   default is meant to be read.
 - **Real exit codes.** A failed call exits non-zero, so a script or an agent can
@@ -87,6 +90,9 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
 | --- | --- |
 | `mcpbox list [server ...]` | List configured server names; `--all` starts them and shows tools |
 | `mcpbox call <server>.<tool> [key=value ...]` | Call a tool |
+| `mcpbox code [file\|-]` | Run a code-mode script that composes tool calls |
+| `mcpbox code --types` | Print the tools as a TypeScript interface |
+| `mcpbox code --js [file\|-]` | Run a JavaScript program against the tools |
 | `mcpbox config [filter ...]` | Show config files and the resolved server set |
 | `mcpbox stop <server>` | Close kept-alive sessions with this name |
 | `mcpbox stop all` | Close all kept-alive sessions and exit the daemon |
@@ -94,11 +100,104 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
 | `mcpbox help` | Show help |
 
 Useful flags: `--all`, `-b` / `--background`, `--no-docs`, `--quiet` / `-q`,
-`--json`, `--brief`, `--raw`, `--timeout <seconds>`,
+`--json`, `--brief`, `--raw`, `-e` / `--code`, `--types`, `--js`,
+`--timeout <seconds>`,
 `--http-url <url>`, `--sse-url <url>`, `--stdio "<command>"`. A `--` stops option parsing so
 option-like words after it remain tool arguments. `config` filters match name
 substrings, with `*` matching any sequence and `?` one character; repeat the
 filter to match any of several names.
+
+## Code mode
+
+Listing a server's tools is enough for a few calls, but chaining them through
+an agent is wasteful: every intermediate result comes back as context. Code
+mode turns the tools into a small script, keeps intermediate values inside
+mcpbox, and prints only what matters.
+
+```sh
+mcpbox code -e '
+libs = context7.resolve-library-id query="react hooks" libraryName=react
+for lib in $libs
+  docs = context7.query-docs libraryId=$lib.id query="useEffect cleanup"
+  $docs.content[0].text
+end
+'
+```
+
+A script has one statement per line:
+
+- `name = server.tool key=value ...` calls the tool and binds the unwrapped
+  result.
+- `server.tool key=value ...` calls without binding.
+- `$name`, `$name.field` or `$name[0].field` prints a value where it appears.
+- `for name in $list` … `end` repeats the lines between them for each item of
+  an array, binding `name` per iteration and restoring it afterwards; loops
+  nest.
+- `# ...` is a comment.
+
+Arguments work exactly as with `call`, including schema coercion (`count=5` is
+an `integer`, `tags=a,b` an array) and raw JSON (`meta:={"a":1}`). Quote a
+value to keep its spaces (`query="react hooks"`); a quote left open, an index
+beyond a value, or a binding written without spaces around `=` is reported with
+its line number instead of being sent.
+
+A value of `$name.path` is replaced by that earlier result, so one call can feed
+the next. When the reference is the whole value it keeps its type (an array
+stays an array); inside a longer value it is interpolated as text, so
+`query="effect in $lib.name"` reads naturally and `count=$n.count` still passes
+a number. `$$` writes a literal `$`.
+
+A variable holds the unwrapped result: `structuredContent` when the server
+sent it, otherwise a single JSON text block, otherwise the text. The last
+call's value is printed, and a `$name` line prints once per loop iteration;
+`--json` prints `{"result", "prints", "bindings"}` instead, where `prints`
+collects those lines. The script comes from a file, from stdin for `-`, or
+from `-e`.
+
+`mcpbox code --types [server ...]` prints the same tools as a compact
+TypeScript interface, with their docs — the API a code-mode agent loads
+instead of every JSON schema:
+
+```sh
+mcpbox code --types context7
+```
+
+### JavaScript
+
+When a line script is too small a language, `--js` runs a real JavaScript
+program against the same tools:
+
+```sh
+mcpbox code --js docs.js
+```
+
+```js
+var libs = await call("context7.resolve-library-id", {
+  query: "react hooks",
+  libraryName: "react",
+});
+for (var i = 0; i < libs.length; i++) {
+  var docs = await call("context7.query-docs", {
+    libraryId: libs[i].id,
+    query: "useEffect cleanup",
+  });
+  console.log(docs.content[0].text);
+}
+```
+
+`call("server.tool", args)` resolves to the unwrapped result, just like a
+binding in the line script, and rejects when the call fails, so `try`/`catch`
+sees it. `console.log` prints a line as it happens and `return value` prints
+the value at the end; `--json` prints `{"result", "prints"}` instead. No
+runtime is needed: QuickJS is compiled into the binary, which grows by about a
+megabyte. Every configured server is started up front, because a program
+chooses its servers at run time; a server that fails to start only makes its
+own calls fail.
+
+Each server is started once per script and reused for every line that targets
+it. A failing call stops the script with a non-zero exit and is never
+retried. Scripts run one-shot: `code` opens its own sessions rather than
+using the keep-alive service.
 
 ## Documentation and startup
 

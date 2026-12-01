@@ -29,6 +29,51 @@ echo "== stdio transport =="
 "$BIN" call adhoc.echo --stdio "python3 tests/fixtures/echo_server.py" \
   name=hi count=5 ratio=1.5 flag=true tags=a,b
 
+# Code mode: the typed API, then a script whose second call is fed by the
+# first one's unwrapped result.
+echo
+echo "== code mode =="
+"$BIN" code --types --stdio "python3 tests/fixtures/echo_server.py"
+"$BIN" code - --stdio "python3 tests/fixtures/echo_server.py" <<'CODE'
+# Bind the echoed arguments, then reuse them in a second call.
+first = adhoc.echo name="hello world" count=5
+second = adhoc.echo name=$first.name count=$first.count
+$second
+CODE
+
+# A loop repeats a call per item, and a reference inside a value interpolates
+# as text while a whole-value reference keeps its JSON type.
+"$BIN" code - --stdio "python3 tests/fixtures/echo_server.py" <<'CODE'
+base = adhoc.echo name=list count=2 tags:=["a","b"]
+for tag in $base.tags
+  one = adhoc.echo name="tag $tag costs $$1" count=$base.count
+  $one.name
+end
+CODE
+
+echo
+echo "== JavaScript mode =="
+"$BIN" code --js - --stdio "python3 tests/fixtures/echo_server.py" <<'JS'
+var base = await call("adhoc.echo", { name: "js", count: 3, tags: ["a", "b"] });
+for (var i = 0; i < base.tags.length; i++) {
+  var one = await call("adhoc.echo", { name: "tag " + base.tags[i], count: base.count });
+  console.log(one.name);
+}
+try {
+  await call("adhoc.nope", {});
+} catch (e) {
+  console.log("caught:", e.message);
+}
+return base.count + 1;
+JS
+
+# A JavaScript failure the script does not catch must still exit nonzero.
+if "$BIN" code --js -q --stdio "python3 tests/fixtures/echo_server.py" \
+  -e 'throw new Error("expected failure");' 2>/dev/null; then
+  echo "error: an uncaught JavaScript error exited 0" >&2
+  exit 1
+fi
+
 echo
 echo "== HTTP transport =="
 MARKER="$(mktemp)"
