@@ -558,8 +558,25 @@ async fn daemon_execute(
         "'\{server.name}' has no tool named '\{name}'" + available_tools(tools),
       )
   }
-  let pairs = daemon_strings(daemon_field(request, "pairs"))
-  let arguments = build_arguments(pairs, tool.input_schema)
+  // Code mode has already resolved and coerced its arguments to JSON, while
+  // `call` sends `key=value` strings. Accept both so neither path pays for a
+  // lossy round trip through the other representation.
+  let arguments = match request {
+    Object(fields) =>
+      match fields.get("arguments") {
+        Some(value) => value
+        None =>
+          build_arguments(
+            daemon_strings(daemon_field(request, "pairs")),
+            tool.input_schema,
+          )
+      }
+    _ =>
+      build_arguments(
+        daemon_strings(daemon_field(request, "pairs")),
+        tool.input_schema,
+      )
+  }
   let call_result : Result[Json, Error] = Ok(
     call_result_to_json(session.call_tool(name, arguments, timeout)),
   ) catch {
@@ -590,6 +607,108 @@ fn secret_matches(expected : String, supplied : String) -> Bool {
     difference = difference | (a[i].to_int() ^ b[i].to_int())
   }
   difference == 0
+}
+
+///|
+/// The largest request accepted before authentication. A daemon request is a
+/// single JSON object; anything larger is either a bug or a local client trying
+/// to make the service allocate without knowing the token.
+const DAEMON_MAX_REQUEST_BYTES : Int32 = 1048576
+
+///|
+/// How long an unauthenticated connection may take to send its request. The
+/// client is local, so this only needs to cover scheduling and JSON encoding.
+const DAEMON_AUTH_TIMEOUT_MS : Int32 = 1000
+
+///|
+/// Concurrent connections handled by the daemon. Reads happen in parallel;
+/// tool execution is serialized on a mutex because it owns the shared sessions.
+const DAEMON_MAX_CONNECTIONS : Int32 = 64
+
+///|
+/// Read one newline-terminated request, refusing to buffer more than
+/// `DAEMON_MAX_REQUEST_BYTES`. `None` means the peer connected and closed
+/// without a request (the liveness probe).
+async fn read_daemon_request(conn : @socket.Tcp) -> String? raise Error {
+  let buffer : FixedArray[Byte] = FixedArray::make(
+    DAEMON_MAX_REQUEST_BYTES + 1,
+    b'\x00',
+  )
+  let mut total = 0
+  while total <= DAEMON_MAX_REQUEST_BYTES {
+    let remaining = DAEMON_MAX_REQUEST_BYTES + 1 - total
+    let limit = if remaining < 4096 { remaining } else { 4096 }
+    let chunk = conn.read_some(max_len=limit)
+    match chunk {
+      None => break
+      Some(bytes) =>
+        for byte in bytes {
+          if byte == b'\n' {
+            return Some(
+              @utf8.decode(buffer.unsafe_reinterpret_as_bytes()[0:total]),
+            )
+          }
+          if total >= DAEMON_MAX_REQUEST_BYTES {
+            raise fail("background service request is too large")
+          }
+          buffer[total] = byte
+          total += 1
+        }
+    }
+  }
+  if total == 0 {
+    None
+  } else {
+    Some(@utf8.decode(buffer.unsafe_reinterpret_as_bytes()[0:total]))
+  }
+}
+
+///|
+async fn handle_daemon_connection(
+  conn : @socket.Tcp,
+  token : String,
+  sessions : Map[String, DaemonEntry],
+  execute_lock : @async.Mutex,
+  listener : @socket.TcpServer,
+  endpoint : String,
+) -> Unit {
+  defer conn.close()
+  let line = @async.with_timeout(DAEMON_AUTH_TIMEOUT_MS, () => {
+    read_daemon_request(conn)
+  }) catch {
+    _ => None
+  }
+  let text = match line {
+    None => return
+    Some(text) => text
+  }
+  let request = @json.parse(text) catch { _ => return }
+  let supplied = daemon_string(request, "token") catch { _ => "" }
+  if !secret_matches(token, supplied) {
+    return
+  }
+  execute_lock.acquire()
+  defer execute_lock.release()
+  let (response, quit) = try {
+    let (result, quit) = daemon_execute(request, sessions)
+    (Json::object({ "result": result }), quit)
+  } catch {
+    error => (Json::object({ "error": Json::string(error_text(error)) }), false)
+  }
+  @async.with_timeout(5000, () => conn.write(response.stringify() + "\n")) catch {
+    _ => ()
+  }
+  // Closing a listener does not reliably wake a pending `accept` in the
+  // async runtime, so a `stop all` must terminate the process itself. Do it
+  // only after the response is on the wire; the endpoint is removed first so
+  // the next command starts a fresh daemon rather than reading a stale one.
+  if quit {
+    listener.close()
+    @fs.remove(endpoint) catch {
+      _ => ()
+    }
+    mcpbox_exit(0)
+  }
 }
 
 ///|
@@ -635,51 +754,20 @@ async fn daemon_main() -> Unit raise Error {
   )
   @fs.rename(endpoint + ".tmp", endpoint, replace=true)
   let sessions : Map[String, DaemonEntry] = Map([])
-  let outcome : Result[Unit, Error] = try {
-    let mut stopping = false
-    while !stopping {
-      let (conn, _) = listener.accept()
-      defer conn.close()
-      try {
-        let reader : &@io.Reader = conn
-        let line = @async.with_timeout(5000, () => reader.read_until("\n"))
-        match line {
-          None => () // A connect-only liveness probe.
-          Some(text) => {
-            let request = @json.parse(text)
-            if !secret_matches(token, daemon_string(request, "token")) {
-              raise fail("invalid background service token")
-            }
-            let response = try {
-              let (result, quit) = daemon_execute(request, sessions)
-              stopping = quit
-              Json::object({ "result": result })
-            } catch {
-              error =>
-                Json::object({ "error": Json::string(error_text(error)) })
-            }
-            @async.with_timeout(5000, () => {
-              conn.write(response.stringify() + "\n")
-            })
-          }
-        }
-      } catch {
-        _ => ()
-      } // A disconnected client must not stop other sessions.
-    }
-    Ok(())
-  } catch {
-    error => Err(error)
-  }
+  let execute_lock = @async.Mutex::Mutex()
+  listener.run_forever(
+    (conn, _) => {
+      handle_daemon_connection(
+        conn, token, sessions, execute_lock, listener, endpoint,
+      )
+    },
+    max_connections=DAEMON_MAX_CONNECTIONS,
+  )
   for _, entry in sessions {
     entry.live.close()
   }
   @fs.remove(endpoint) catch {
     _ => ()
-  }
-  match outcome {
-    Ok(_) => ()
-    Err(error) => raise error
   }
 }
 

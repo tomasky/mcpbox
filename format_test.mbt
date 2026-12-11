@@ -215,3 +215,28 @@ test "transport_target hides credential-looking stdio arguments" {
     "run --token <redacted> --api-key=<redacted> --port 1",
   )
 }
+
+///|
+test "transport_target redacts URL credentials, query values and fragments" {
+  let server : @mcpbox.Server = {
+    name: "s",
+    kind: @mcpbox.ServerKind::Http({
+      url: "https://user:pass@example.com/mcp?token=abc&mode=full#secret",
+      headers: Map([]),
+    }),
+    note: "",
+  }
+  assert_eq(
+    @mcpbox.transport_target(server),
+    "https://example.com/mcp?token=<redacted>&mode=<redacted>#<redacted>",
+  )
+  let plain : @mcpbox.Server = {
+    name: "s",
+    kind: @mcpbox.ServerKind::Sse({
+      url: "http://127.0.0.1:8080/sse",
+      headers: Map([]),
+    }),
+    note: "",
+  }
+  assert_eq(@mcpbox.transport_target(plain), "http://127.0.0.1:8080/sse")
+}

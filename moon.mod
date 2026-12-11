@@ -10,7 +10,7 @@
 
 name = "kupas/mcpbox"
 
-version = "0.4.0"
+version = "0.4.2"
 
 readme = "README.mbt.md"
 

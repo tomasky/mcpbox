@@ -120,21 +120,21 @@ if [ -z "$openssl_prefix" ]; then
         die "could not download OpenSSL $openssl_version (set MCPBOX_OPENSSL_TARBALL)"
     fi
     # The tarball is compiled and linked into every released binary, so a
-    # substituted download would silently become part of the artifact. A
-    # pinned digest is optional because the version can be bumped without
-    # touching this script, but an unverified download is called out.
-    if [ -n "${MCPBOX_OPENSSL_SHA256:-}" ]; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$tarball" | awk '{print $1}')"
-      else
-        actual="$(shasum -a 256 "$tarball" | awk '{print $1}')"
-      fi
-      [ "$actual" = "$MCPBOX_OPENSSL_SHA256" ] ||
-        die "OpenSSL tarball checksum mismatch: expected $MCPBOX_OPENSSL_SHA256, got $actual"
-      say "mcpbox: verified the OpenSSL tarball checksum"
-    else
-      say "mcpbox: warning: MCPBOX_OPENSSL_SHA256 is not set; the OpenSSL tarball is not verified"
+    # substituted download would silently become part of the artifact. Refuse
+    # to build when the caller has not pinned the digest; release.yml sets it.
+    if [ -z "${MCPBOX_OPENSSL_SHA256:-}" ]; then
+      die "MCPBOX_OPENSSL_SHA256 is not set; refusing to build with an unverified OpenSSL tarball"
     fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual="$(sha256sum "$tarball" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      actual="$(shasum -a 256 "$tarball" | awk '{print $1}')"
+    else
+      die "no sha256sum or shasum available to verify the OpenSSL tarball"
+    fi
+    [ "$actual" = "$MCPBOX_OPENSSL_SHA256" ] ||
+      die "OpenSSL tarball checksum mismatch: expected $MCPBOX_OPENSSL_SHA256, got $actual"
+    say "mcpbox: verified the OpenSSL tarball checksum"
     tar -xzf "$tarball" -C "$work"
   fi
   say "mcpbox: building a static OpenSSL for musl (openssldir=$openssl_openssldir)"

@@ -207,15 +207,17 @@ fn js_deliver(
 async fn js_answer(
   context : @quickjs.Context,
   request : Json,
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   unavailable : Map[String, String],
+  daemon : DaemonLocator?,
   opts : Options,
 ) -> Unit raise Error {
   let id = js_request_id(request)
   let name = js_request_name(request)
   let outcome = js_call_outcome(
-    request, name, sessions, tools_cache, unavailable, opts,
+    request, name, servers, sessions, tools_cache, unavailable, daemon, opts,
   )
   match outcome {
     Ok(value) => js_deliver(context, id, true, value)
@@ -229,12 +231,14 @@ async fn js_answer(
 async fn js_call_outcome(
   request : Json,
   name : String,
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   unavailable : Map[String, String],
+  daemon : DaemonLocator?,
   opts : Options,
 ) -> Result[Json, String] {
-  let known = known_server_names(sessions)
+  let known = server_name_list(servers)
   for server_name in unavailable.keys() {
     known.push(server_name)
   }
@@ -246,13 +250,27 @@ async fn js_call_outcome(
       return Err("server '" + server_name + "' is unavailable: " + reason)
     None => ()
   }
-  if !sessions.contains(server_name) {
+  let server = match find_server(servers, server_name) {
+    Some(server) => server
+    None => return Err("no server named '" + server_name + "'")
+  }
+  if daemon is None && !sessions.contains(server_name) {
     return Err("no server named '" + server_name + "'")
   }
   let pairs = js_request_pairs(request)
-  let value = code_js_call(
-    server_name, tool_name, pairs, sessions, tools_cache, opts,
-  ) catch {
+  let value = try {
+    match daemon {
+      Some(locator) => {
+        let fields : Map[String, Json] = Map([])
+        for pair in pairs {
+          fields[pair.0] = pair.1
+        }
+        code_daemon_call(locator, server, tool_name, Json::object(fields), opts)
+      }
+      None =>
+        code_js_call(server, tool_name, pairs, sessions, tools_cache, opts)
+    }
+  } catch {
     error => return Err(error_text(error))
   }
   Ok(value)
@@ -309,9 +327,11 @@ async fn js_loop(
   context : @quickjs.Context,
   runtime : @quickjs.Runtime,
   script : String,
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   unavailable : Map[String, String],
+  daemon : DaemonLocator?,
   opts : Options,
   prints : Array[Json],
 ) -> Result[Json, String] {
@@ -376,7 +396,9 @@ async fn js_loop(
       _ =>
         return Err("the engine produced a request that is not JSON: " + request)
     }
-    js_answer(context, parsed, sessions, tools_cache, unavailable, opts) catch {
+    js_answer(
+      context, parsed, servers, sessions, tools_cache, unavailable, daemon, opts,
+    ) catch {
       error => return Err(error_text(error))
     }
   }
@@ -407,9 +429,11 @@ async fn js_loop(
 /// script `return`s (or `null`). The engine is torn down on both paths.
 async fn run_js_script(
   script : String,
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   unavailable : Map[String, String],
+  daemon : DaemonLocator?,
   opts : Options,
   prints : Array[Json],
 ) -> Json raise Error {
@@ -424,7 +448,8 @@ async fn run_js_script(
   runtime.set_interrupt(interrupt)
   mcpbox_js_watch(interrupt)
   let outcome = js_loop(
-    context, runtime, script, sessions, tools_cache, unavailable, opts, prints,
+    context, runtime, script, servers, sessions, tools_cache, unavailable, daemon,
+    opts, prints,
   ) catch {
     error => Err(error_text(error))
   }
@@ -496,6 +521,7 @@ async fn cmd_code_js(
   opts : Options,
   script : String,
   servers : Array[Server],
+  daemon : DaemonLocator?,
 ) -> Unit raise Error {
   if script.trim().length() == 0 {
     raise fail("the JavaScript script is empty")
@@ -506,21 +532,38 @@ async fn cmd_code_js(
   let prints : Array[Json] = []
   let result : Array[Json] = [Json::null()]
   startup_progress(opts, "running a JavaScript script…")
-  let started : Array[Bool] = [false]
-  with_js_sessions(
-    servers,
-    0,
-    opts.timeout_ms,
-    sessions,
-    unavailable,
-    started,
-    () => {
-      let value = run_js_script(
-        script, sessions, tools_cache, unavailable, opts, prints,
+  match daemon {
+    Some(_) =>
+      // The daemon starts a server on first use, so a script that never touches
+      // a broken server is not blocked by it.
+      result[0] = run_js_script(
+        script, servers, sessions, tools_cache, unavailable, daemon, opts, prints,
       )
-      result[0] = value
-    },
-  )
+    None => {
+      let started : Array[Bool] = [false]
+      with_js_sessions(
+        servers,
+        0,
+        opts.timeout_ms,
+        sessions,
+        unavailable,
+        started,
+        () => {
+          let value = run_js_script(
+            script,
+            servers,
+            sessions,
+            tools_cache,
+            unavailable,
+            None,
+            opts,
+            prints,
+          )
+          result[0] = value
+        },
+      )
+    }
+  }
   if opts.json {
     let fields : Map[String, Json] = {
       "result": result[0],

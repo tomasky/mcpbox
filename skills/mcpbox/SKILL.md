@@ -64,13 +64,16 @@ and then run one statement per line:
 
 ```sh
 mcpbox code -e '
-libs = ct7.resolve-library-id libraryName=react query="React hooks docs"
-for lib in $libs
-  docs = ct7.query-docs libraryId=$lib.id query="useEffect cleanup"
-  $docs.content[0].text
-end
+found = ct7.resolve-library-id libraryName=react query="React hooks docs"
+$found
+docs = ct7.query-docs libraryId=/facebook/react query="useEffect cleanup"
+$docs
 '
 ```
+
+Context7 returns these results as plain text, so `$found` and `$docs` print the
+text directly. `$name.field`, `[index]` and `for` apply when a tool returns
+structured content or a JSON text block.
 
 `name = server.tool key=value ...` binds the unwrapped result;
 `$name.path` (including `[0]` indexes) feeds it into a later argument or
@@ -92,11 +95,10 @@ handling — pass `--js` and write JavaScript against the same tools:
 
 ```sh
 mcpbox code --js -e '
-var libs = await call("ct7.resolve-library-id", { libraryName: "react", query: "hooks" });
-for (var i = 0; i < libs.length; i++) {
-  var docs = await call("ct7.query-docs", { libraryId: libs[i].id, query: "useEffect" });
-  console.log(docs.content[0].text);
-}
+var found = await call("ct7.resolve-library-id", { libraryName: "react", query: "hooks" });
+console.log(found);
+var docs = await call("ct7.query-docs", { libraryId: "/facebook/react", query: "useEffect" });
+console.log(docs);
 '
 ```
 

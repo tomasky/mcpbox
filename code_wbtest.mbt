@@ -200,6 +200,40 @@ test "generated API quotes dotted targets and marks optional arguments" {
 }
 
 ///|
+test "generated API escapes server-controlled names and comments" {
+  let report : ServerReport = {
+    server: {
+      name: "s",
+      kind: Stdio({ command: "x", args: [], env: Map([]), cwd: "", }),
+      note: "",
+    },
+    info: None,
+    tools: [
+      {
+        name: "evil\"; injected",
+        title: "",
+        description: "close */ comment",
+        input_schema: parse_jsonc(
+          "{\"type\":\"object\",\"properties\":{\"bad\\\"name\":{\"type\":\"string\"}}}",
+        ),
+      },
+    ],
+    error: Some("boom\n// injected"),
+  }
+  let api = render_code_api([report])
+  // A `*/` in a description must not close the JSDoc block early.
+  assert_true(api.contains("close *\\/ comment"))
+  assert_false(api.contains("close */ comment"))
+  // A newline in an error must not create a new generated line.
+  assert_false(api.contains("boom\n// injected"))
+  // A quote in a tool name must be escaped inside the target string.
+  let quoted_target = "s.evil" + "\\" + "\"" + "; injected"
+  assert_true(api.contains(quoted_target))
+  let quoted_name = "bad" + "\\" + "\"" + "name"
+  assert_true(api.contains(quoted_name))
+}
+
+///|
 fn code_error_text(script : String) -> String {
   try {
     ignore(parse_code_script(script))

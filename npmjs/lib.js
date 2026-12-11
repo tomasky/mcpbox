@@ -179,6 +179,9 @@ async function verify(dest, url, log) {
   try {
     published = (await fetchText(`${url}.sha256`)).trim();
   } catch {
+    // `dest` was already renamed into place by downloadTo. Remove it before
+    // failing, otherwise the next run sees a runnable file and trusts it.
+    fs.rmSync(dest, { force: true });
     throw new Error(
       `no checksum published for ${path.basename(url)}; ` +
         "set MCPBOX_NO_VERIFY=1 to download without verification"
@@ -186,6 +189,7 @@ async function verify(dest, url, log) {
   }
   const expected = (published.split(/\s+/)[0] || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(expected)) {
+    fs.rmSync(dest, { force: true });
     throw new Error(
       `published checksum for ${path.basename(url)} is not a SHA-256 digest; ` +
         "set MCPBOX_NO_VERIFY=1 to download without verification"

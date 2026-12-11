@@ -6,10 +6,10 @@
 ///
 /// The script language is deliberately tiny and line-oriented:
 ///
-///     libs = context7.resolve-library-id query="react hooks" libraryName=react
-///     $libs[0].id
-///     docs = context7.query-docs libraryId=$libs[0].id query="useEffect"
-///     $docs.content[0].text
+///     found = context7.resolve-library-id query="react hooks" libraryName=react
+///     $found
+///     docs = context7.query-docs libraryId=/facebook/react query="useEffect"
+///     $docs
 ///
 /// A variable holds the unwrapped MCP result: `structuredContent` when the
 /// server sent it, otherwise a single JSON text block, otherwise the joined
@@ -335,16 +335,6 @@ fn resolve_code_target(
     Some(pair) => pair
     None => code_target(target)
   }
-}
-
-///|
-/// The server names a script can address, taken from the open sessions.
-fn known_server_names(sessions : Map[String, Session]) -> Array[String] {
-  let names : Array[String] = []
-  for name in sessions.keys() {
-    names.push(name)
-  }
-  names
 }
 
 ///|
@@ -690,10 +680,12 @@ async fn with_code_sessions(
 /// recent call, which is what a script prints when it ends in a call.
 async fn run_code_steps(
   steps : Array[CodeStep],
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   vars : Map[String, Json],
   opts : Options,
+  daemon : DaemonLocator?,
   last_result : Array[Json?],
   prints : Array[Json],
 ) -> Unit raise Error {
@@ -701,10 +693,12 @@ async fn run_code_steps(
     steps,
     0,
     steps.length(),
+    servers,
     sessions,
     tools_cache,
     vars,
     opts,
+    daemon,
     last_result,
     prints,
   )
@@ -718,10 +712,12 @@ async fn run_code_range(
   steps : Array[CodeStep],
   start : Int32,
   stop : Int32,
+  servers : Array[Server],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   vars : Map[String, Json],
   opts : Options,
+  daemon : DaemonLocator?,
   last_result : Array[Json?],
   prints : Array[Json],
 ) -> Unit raise Error {
@@ -751,10 +747,12 @@ async fn run_code_range(
           steps,
           i + 1,
           block_end,
+          servers,
           sessions,
           tools_cache,
           vars,
           opts,
+          daemon,
           last_result,
           prints,
         )
@@ -780,15 +778,25 @@ async fn run_code_range(
       Call(binding, server_name, tool_name, pairs) => {
         let (resolved_server, resolved_tool) = resolve_code_target(
           server_name + "." + tool_name,
-          known_server_names(sessions),
+          server_name_list(servers),
         ) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
+        }
+        let server = match find_server(servers, resolved_server) {
+          Some(server) => server
+          None =>
+            raise fail(
+              "line \{step.line}: no server named '" +
+              resolved_server +
+              "'" +
+              available_names(servers),
+            )
         }
         let resolved = resolve_code_pairs(vars, pairs) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
-        let (session, tool) = code_find_tool(
-          resolved_server, resolved_tool, sessions, tools_cache, opts,
+        let tool = code_find_tool(
+          server, resolved_tool, sessions, tools_cache, daemon, opts,
         ) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
@@ -796,7 +804,7 @@ async fn run_code_range(
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
         let value = code_call_tool(
-          session, resolved_server, resolved_tool, arguments, opts,
+          server, resolved_tool, arguments, sessions, daemon, opts,
         ) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
@@ -816,62 +824,124 @@ async fn run_code_range(
 /// them. Shared by the line DSL and JavaScript mode, so both report the same
 /// failures; callers add their own context (a line number, or a target name).
 async fn code_find_tool(
-  server_name : String,
+  server : Server,
   tool_name : String,
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
+  daemon : DaemonLocator?,
   opts : Options,
-) -> (Session, Tool) raise Error {
-  let session = match sessions.get(server_name) {
-    Some(session) => session
-    None => raise fail("no session for server '" + server_name + "'")
-  }
-  let tools = match tools_cache.get(server_name) {
+) -> Tool raise Error {
+  let tools = match tools_cache.get(server.name) {
     Some(tools) => tools
     None => {
-      let tools = session.list_tools(opts.timeout_ms) catch {
-        error =>
-          raise fail(
-            "cannot list tools of '" + server_name + "': " + error_text(error),
-          )
+      let tools = match daemon {
+        Some(locator) =>
+          parse_tools(
+            daemon_request(
+              locator,
+              daemon_work("list", server, opts),
+              opts.timeout_ms,
+            ),
+          ) catch {
+            error =>
+              raise fail(
+                "cannot list tools of '" +
+                server.name +
+                "': " +
+                error_text(error),
+              )
+          }
+        None =>
+          match sessions.get(server.name) {
+            Some(session) =>
+              session.list_tools(opts.timeout_ms) catch {
+                error =>
+                  raise fail(
+                    "cannot list tools of '" +
+                    server.name +
+                    "': " +
+                    error_text(error),
+                  )
+              }
+            None => raise fail("no session for server '" + server.name + "'")
+          }
       }
-      tools_cache[server_name] = tools
+      tools_cache[server.name] = tools
       tools
     }
   }
-  let tool = match find_tool(tools, tool_name) {
+  match find_tool(tools, tool_name) {
     Some(tool) => tool
     None =>
       raise fail(
         "'" +
-        server_name +
+        server.name +
         "' has no tool named '" +
         tool_name +
         "'" +
         available_tools(tools),
       )
   }
-  (session, tool)
 }
 
 ///|
 /// Call an already-resolved tool and unwrap its result.
 async fn code_call_tool(
-  session : Session,
-  server_name : String,
+  server : Server,
+  tool_name : String,
+  arguments : Json,
+  sessions : Map[String, Session],
+  daemon : DaemonLocator?,
+  opts : Options,
+) -> Json raise Error {
+  let result = match daemon {
+    Some(locator) =>
+      code_daemon_call(locator, server, tool_name, arguments, opts)
+    None => {
+      let session = match sessions.get(server.name) {
+        Some(session) => session
+        None => raise fail("no session for server '" + server.name + "'")
+      }
+      let result = session.call_tool(tool_name, arguments, opts.timeout_ms) catch {
+        error =>
+          raise fail(
+            server.name + "." + tool_name + " failed: " + error_text(error),
+          )
+      }
+      if result.is_error {
+        raise fail(
+          server.name +
+          "." +
+          tool_name +
+          " reported an error: " +
+          render_call_result(result),
+        )
+      }
+      code_result_value(result)
+    }
+  }
+  result
+}
+
+///|
+/// Run one code-mode call through the warm daemon. The arguments are already
+/// coerced JSON, so they are sent as-is rather than rebuilt from strings.
+async fn code_daemon_call(
+  locator : DaemonLocator,
+  server : Server,
   tool_name : String,
   arguments : Json,
   opts : Options,
 ) -> Json raise Error {
-  let result = session.call_tool(tool_name, arguments, opts.timeout_ms) catch {
-    error =>
-      raise fail(
-        server_name + "." + tool_name + " failed: " + error_text(error),
-      )
-  }
+  let request = daemon_work("call", server, opts)
+  guard request is Object(fields) else { raise fail("invalid daemon request") }
+  fields["tool"] = Json::string(tool_name)
+  fields["arguments"] = arguments
+  let raw = daemon_request(locator, request, opts.timeout_ms)
+  let result = parse_call_result(raw)
   if result.is_error {
     raise fail(
-      server_name +
+      server.name +
       "." +
       tool_name +
       " reported an error: " +
@@ -885,21 +955,19 @@ async fn code_call_tool(
 /// Answer one queued JavaScript call. The arguments already are JSON, so they
 /// are passed through as-is rather than coerced against the tool's schema.
 async fn code_js_call(
-  server_name : String,
+  server : Server,
   tool_name : String,
   pairs : Array[(String, Json)],
   sessions : Map[String, Session],
   tools_cache : Map[String, Array[Tool]],
   opts : Options,
 ) -> Json raise Error {
-  let (session, _tool) = code_find_tool(
-    server_name, tool_name, sessions, tools_cache, opts,
-  )
+  ignore(code_find_tool(server, tool_name, sessions, tools_cache, None, opts))
   let fields : Map[String, Json] = Map([])
   for pair in pairs {
     fields[pair.0] = pair.1
   }
-  code_call_tool(session, server_name, tool_name, Json::object(fields), opts)
+  code_call_tool(server, tool_name, Json::object(fields), sessions, None, opts)
 }
 
 ///|
@@ -913,6 +981,74 @@ fn code_ts_type(schema : Json) -> String {
     "object" => "Record<string, Json>"
     _ => "Json"
   }
+}
+
+///|
+/// Quote a string for a TypeScript literal, escaping quotes, backslashes and
+/// line breaks. Server and tool names are remote input and must never be able
+/// to close the string or start a new statement in generated code.
+fn code_ts_quoted(text : String) -> String {
+  let out = StringBuilder()
+  out.write_char('"')
+  for c in text.to_array() {
+    if c == '"' || c == '\\' {
+      out.write_char('\\')
+      out.write_char(c)
+    } else if c == '\n' {
+      out.write_string("\\n")
+    } else if c == '\r' {
+      out.write_string("\\r")
+    } else if c == '\t' {
+      out.write_string("\\t")
+    } else if c.to_int() < 0x20 || c.to_int() == 0x7F {
+      // Drop other control characters: names do not need them and a raw one
+      // would end the generated line.
+      continue
+    } else {
+      out.write_char(c)
+    }
+  }
+  out.write_char('"')
+  out.to_string()
+}
+
+///|
+/// Keep a server-controlled comment line inside the generated JSDoc block.
+fn code_ts_doc_line(line : String) -> String {
+  let chars = line.to_array()
+  let out = StringBuilder()
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '*' && i + 1 < chars.length() && chars[i + 1] == '/' {
+      out.write_string("*\\/")
+      i += 2
+    } else if chars[i] == '\n' || chars[i] == '\r' {
+      out.write_char(' ')
+      i += 1
+    } else if chars[i].to_int() < 0x20 && chars[i] != '\t' {
+      i += 1
+    } else {
+      out.write_char(chars[i])
+      i += 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Keep a server-controlled error message on one `//` line.
+fn code_ts_comment(text : String) -> String {
+  let out = StringBuilder()
+  for c in text.to_array() {
+    if c == '\n' || c == '\r' {
+      out.write_char(' ')
+    } else if c.to_int() < 0x20 && c != '\t' {
+      continue
+    } else {
+      out.write_char(c)
+    }
+  }
+  out.to_string()
 }
 
 ///|
@@ -936,16 +1072,7 @@ fn code_ts_property_name(name : String) -> String {
   if plain {
     return name
   }
-  let out = StringBuilder()
-  out.write_char('"')
-  for c in chars {
-    if c == '"' || c == '\\' {
-      out.write_char('\\')
-    }
-    out.write_char(c)
-  }
-  out.write_char('"')
-  out.to_string()
+  code_ts_quoted(name)
 }
 
 ///|
@@ -1010,22 +1137,30 @@ fn render_code_api(reports : Array[ServerReport]) -> String {
     match report.error {
       Some(message) =>
         out.write_string(
-          "  // " + report.server.name + ": unavailable — " + message + "\n",
+          "  // " +
+          code_ts_comment(report.server.name + ": unavailable — " + message) +
+          "\n",
         )
       None => ()
     }
     let tools = report.tools.copy()
     tools.sort_by((a, b) => a.name.lexical_compare(b.name))
     for tool in tools {
-      for line in render_tool_doc(tool, "  ") {
+      let doc = render_tool_doc(tool, "  ")
+      for i in 0..<doc.length() {
+        // The last line closes the comment; escape server-controlled `*/`
+        // only inside the body.
+        let line = if i + 1 == doc.length() {
+          doc[i]
+        } else {
+          code_ts_doc_line(doc[i])
+        }
         out.write_string(line + "\n")
       }
       out.write_string(
-        "  \"" +
-        report.server.name +
-        "." +
-        tool.name +
-        "\"(args: " +
+        "  " +
+        code_ts_quoted(report.server.name + "." + tool.name) +
+        "(args: " +
         code_ts_params(tool.input_schema) +
         "): Promise<Json>;\n",
       )
@@ -1133,8 +1268,18 @@ async fn cmd_code(args : Array[String]) -> Unit raise Error {
       read_code_script(opts.positional[0])
     }
   }
+  let daemon = if opts.background {
+    if adhoc_server(opts) is Some(_) {
+      raise fail(
+        "background mode cannot keep an ad-hoc server; configure it or drop -b",
+      )
+    }
+    daemon_for_command(opts)
+  } else {
+    None
+  }
   if opts.js {
-    return cmd_code_js(opts, script, servers)
+    return cmd_code_js(opts, script, servers, daemon)
   }
   let steps = parse_code_script(script)
   if steps.length() == 0 {
@@ -1147,11 +1292,26 @@ async fn cmd_code(args : Array[String]) -> Unit raise Error {
   let last_result : Array[Json?] = [None]
   let prints : Array[Json] = []
   startup_progress(opts, "running a code-mode script…")
-  with_code_sessions(used, 0, opts.timeout_ms, sessions, sessions => {
-    run_code_steps(
-      steps, sessions, tools_cache, vars, opts, last_result, prints,
-    )
-  })
+  match daemon {
+    Some(_) =>
+      run_code_steps(
+        steps, used, sessions, tools_cache, vars, opts, daemon, last_result, prints,
+      )
+    None =>
+      with_code_sessions(used, 0, opts.timeout_ms, sessions, sessions => {
+        run_code_steps(
+          steps,
+          used,
+          sessions,
+          tools_cache,
+          vars,
+          opts,
+          None,
+          last_result,
+          prints,
+        )
+      })
+  }
   if opts.json {
     let result = match last_result[0] {
       Some(value) => value
@@ -1246,9 +1406,12 @@ fn code_help_text() -> String {
     "  return value                    prints the value at the end\n",
   )
   out.write_string(
-    "  A failed call rejects, so try/catch sees it. Every configured server\n",
+    "  A failed call rejects, so try/catch sees it. Without -b every\n",
   )
-  out.write_string("  is started up front.\n")
+  out.write_string(
+    "  configured server is started up front; with -b the daemon starts each\n",
+  )
+  out.write_string("  server on first use.\n")
   out.write_string("\n")
   out.write_string("Options:\n")
   out.write_string("  -e, --code <script>    inline script instead of a file\n")
@@ -1257,6 +1420,9 @@ fn code_help_text() -> String {
   )
   out.write_string(
     "  --js                   run the script as JavaScript instead of the DSL\n",
+  )
+  out.write_string(
+    "  -b, --background       use the keep-alive service instead of one-shot sessions\n",
   )
   out.write_string("  -q, --quiet            hide the startup line on stderr\n")
   out.write_string(
@@ -1269,14 +1435,13 @@ fn code_help_text() -> String {
   out.write_string("Example:\n")
   out.write_string("  mcpbox code -e '\n")
   out.write_string(
-    "    libs = context7.resolve-library-id query=\"react hooks\" libraryName=react\n",
+    "    found = context7.resolve-library-id query=\"react hooks\" libraryName=react\n",
   )
-  out.write_string("    for lib in $libs\n")
+  out.write_string("    $found\n")
   out.write_string(
-    "      docs = context7.query-docs libraryId=$lib.id query=\"useEffect\"\n",
+    "    docs = context7.query-docs libraryId=/facebook/react query=\"useEffect\"\n",
   )
-  out.write_string("      $docs.content[0].text\n")
-  out.write_string("    end\n")
+  out.write_string("    $docs\n")
   out.write_string("  '\n")
   out.to_string()
 }

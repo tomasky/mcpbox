@@ -79,6 +79,10 @@ jobs:
 
       - name: Build (static, release)
         if: matrix.musl
+        env:
+          # Digest of openssl-3.5.4.tar.gz, pinned so a substituted download
+          # cannot become part of a released static binary.
+          MCPBOX_OPENSSL_SHA256: 967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99
         run: ./scripts/build-linux-static.sh "dist/mcpbox-${{ matrix.target }}"
 
       - name: Build (release)

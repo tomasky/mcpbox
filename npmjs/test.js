@@ -5,6 +5,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 
 const lib = require("./lib.js");
@@ -109,5 +112,48 @@ test("an unsupported platform explains itself", async () => {
     Object.defineProperty(process, "arch", { value: realArch });
     if (saved === undefined) delete process.env.MCPBOX_BINARY;
     else process.env.MCPBOX_BINARY = saved;
+  }
+});
+
+test("a binary with no published checksum is not left runnable", async () => {
+  if (!lib.targetName()) return;
+  const keys = [
+    "MCPBOX_BINARY",
+    "MCPBOX_SKIP_DOWNLOAD",
+    "MCPBOX_FORCE_DOWNLOAD",
+    "MCPBOX_NO_VERIFY",
+    "MCPBOX_DOWNLOAD_BASE",
+    "MCPBOX_CACHE_DIR",
+  ];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpbox-test-"));
+  const server = http.createServer((req, res) => {
+    if (req.url.endsWith(".sha256")) {
+      res.statusCode = 404;
+      res.end("missing");
+    } else {
+      res.statusCode = 200;
+      res.end("#!/bin/sh\nexit 0\n");
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  for (const key of keys) delete process.env[key];
+  process.env.MCPBOX_CACHE_DIR = dir;
+  process.env.MCPBOX_DOWNLOAD_BASE = `http://127.0.0.1:${port}/`;
+  try {
+    await assert.rejects(lib.ensureBinary(), /no checksum published/);
+    const dest = lib.binaryPath(lib.targetName());
+    assert.equal(fs.existsSync(dest), false);
+    // A second run must download and verify again, not execute the leftover.
+    await assert.rejects(lib.ensureBinary(), /no checksum published/);
+    assert.equal(fs.existsSync(dest), false);
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

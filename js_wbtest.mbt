@@ -34,9 +34,11 @@ async fn js_run_alone(
   let unavailable : Map[String, String] = Map([])
   run_js_script(
     script,
+    [],
     sessions,
     tools,
     unavailable,
+    None,
     js_test_options(true),
     prints,
   )

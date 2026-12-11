@@ -372,6 +372,70 @@ fn redact_stdio_args(args : Array[String]) -> Array[String] {
 }
 
 ///|
+/// Hide credentials in a URL before showing it: drop userinfo, redact every
+/// query value (tokens are often passed as `?key=...`), and redact fragments.
+/// The scheme, host, port and path stay visible so the endpoint is still
+/// identifiable.
+fn redact_url(url : String) -> String {
+  let scheme_end = match url.find("://") {
+    Some(index) => index + 3
+    None => return url
+  }
+  let rest = url[scheme_end:]
+  let question = rest.find("?")
+  let hash = rest.find("#")
+  let authority_end = match (question, hash) {
+    (Some(q), Some(h)) => if q < h { q } else { h }
+    (Some(q), None) => q
+    (None, Some(h)) => h
+    (None, None) => rest.length()
+  }
+  let authority = rest[0:authority_end]
+  let visible_authority = match authority.find("@") {
+    Some(at) => authority[at + 1:]
+    None => authority
+  }
+  let tail = rest[authority_end:]
+  let mut query : String? = None
+  let mut fragment : String? = None
+  if tail.length() > 0 {
+    if tail[0] == '?' {
+      let body = tail[1:]
+      match body.find("#") {
+        Some(h) => {
+          query = Some(body[0:h].to_owned())
+          fragment = Some(body[h + 1:].to_owned())
+        }
+        None => query = Some(body.to_owned())
+      }
+    } else if tail[0] == '#' {
+      fragment = Some(tail[1:].to_owned())
+    }
+  }
+  let out = StringBuilder()
+  out.write_string(url[0:scheme_end].to_owned())
+  out.write_string(visible_authority.to_owned())
+  if query is Some(text) {
+    out.write_char('?')
+    let parts : Array[String] = []
+    for part in text.split("&") {
+      if part.length() == 0 {
+        continue
+      }
+      match part.find("=") {
+        Some(eq) => parts.push(part[0:eq].to_owned() + "=<redacted>")
+        None => parts.push("<redacted>")
+      }
+    }
+    out.write_string(parts.join("&"))
+  }
+  if fragment is Some(_) {
+    out.write_string("#<redacted>")
+  }
+  out.to_string()
+}
+
+///|
 /// Where a server connects to, for a listing.
 pub fn transport_target(server : Server) -> String {
   match server.kind {
@@ -381,8 +445,8 @@ pub fn transport_target(server : Server) -> String {
       } else {
         spec.command + " " + redact_stdio_args(spec.args).join(" ")
       }
-    Http(spec) => spec.url
-    Sse(spec) => spec.url
+    Http(spec) => redact_url(spec.url)
+    Sse(spec) => redact_url(spec.url)
   }
 }
 

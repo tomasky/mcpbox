@@ -116,13 +116,17 @@ mcpbox, and prints only what matters.
 
 ```sh
 mcpbox code -e '
-libs = context7.resolve-library-id query="react hooks" libraryName=react
-for lib in $libs
-  docs = context7.query-docs libraryId=$lib.id query="useEffect cleanup"
-  $docs.content[0].text
-end
+found = context7.resolve-library-id query="react hooks" libraryName=react
+$found
+docs = context7.query-docs libraryId=/facebook/react query="useEffect cleanup"
+$docs
 '
 ```
+
+Context7 returns these results as plain text, so each binding is a string and
+`$found` / `$docs` print it directly. Use `$name.field` and `[index]` (and
+`for`) when a tool returns structured content or a JSON text block; for plain
+text there is nothing to index.
 
 A script has one statement per line:
 
@@ -171,8 +175,9 @@ mcpbox code --types context7
 
 Each server is started once per script and reused for every line that targets
 it. A failing call stops the script with a non-zero exit and is never
-retried. Scripts run one-shot: `code` opens its own sessions rather than
-using the keep-alive service.
+retried. Scripts run one-shot by default: `code` opens its own sessions.
+Add `-b` to reuse the keep-alive service instead, so a long run or repeated
+scripts do not pay the MCP startup cost again.
 
 ### JavaScript
 
@@ -184,17 +189,16 @@ mcpbox code --js docs.js
 ```
 
 ```js
-var libs = await call("context7.resolve-library-id", {
+var found = await call("context7.resolve-library-id", {
   query: "react hooks",
   libraryName: "react",
 });
-for (var i = 0; i < libs.length; i++) {
-  var docs = await call("context7.query-docs", {
-    libraryId: libs[i].id,
-    query: "useEffect cleanup",
-  });
-  console.log(docs.content[0].text);
-}
+console.log(found);
+var docs = await call("context7.query-docs", {
+  libraryId: "/facebook/react",
+  query: "useEffect cleanup",
+});
+console.log(docs);
 ```
 
 `call("server.tool", args)` resolves to the unwrapped result, just like a

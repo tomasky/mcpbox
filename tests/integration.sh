@@ -98,6 +98,118 @@ if "$BIN" code --js -q --stdio "python3 tests/fixtures/echo_server.py" \
   exit 1
 fi
 
+# The documented Context7 examples must run against a server that returns
+# plain text. This is the case the old examples got wrong by indexing .content.
+echo
+echo "== documented code-mode examples =="
+CONTEXT_CONFIG="$(mktemp)"
+cat >"$CONTEXT_CONFIG" <<'JSON'
+{
+  "mcpServers": {
+    "context7": {
+      "command": "python3",
+      "args": ["tests/fixtures/context7_server.py"]
+    }
+  }
+}
+JSON
+DOC_OUTPUT="$(MCPBOX_CONFIG="$CONTEXT_CONFIG" "$BIN" code -e '
+found = context7.resolve-library-id query="react hooks" libraryName=react
+$found
+docs = context7.query-docs libraryId=/facebook/react query="useEffect cleanup"
+$docs
+')" || {
+  echo "error: the documented line-script example failed" >&2
+  rm -f "$CONTEXT_CONFIG"
+  exit 1
+}
+case "$DOC_OUTPUT" in
+  *"Available Libraries"*"useEffect cleanup functions"*) ;;
+  *)
+    printf 'error: the documented example printed unexpected output:\n%s\n' "$DOC_OUTPUT" >&2
+    rm -f "$CONTEXT_CONFIG"
+    exit 1
+    ;;
+esac
+JS_DOC_OUTPUT="$(MCPBOX_CONFIG="$CONTEXT_CONFIG" "$BIN" code --js -e '
+var found = await call("context7.resolve-library-id", {
+  query: "react hooks",
+  libraryName: "react",
+});
+console.log(found);
+var docs = await call("context7.query-docs", {
+  libraryId: "/facebook/react",
+  query: "useEffect cleanup",
+});
+console.log(docs);
+')" || {
+  echo "error: the documented JavaScript example failed" >&2
+  rm -f "$CONTEXT_CONFIG"
+  exit 1
+}
+case "$JS_DOC_OUTPUT" in
+  *"Available Libraries"*"useEffect cleanup functions"*) ;;
+  *)
+    printf 'error: the documented JavaScript example printed unexpected output:\n%s\n' "$JS_DOC_OUTPUT" >&2
+    rm -f "$CONTEXT_CONFIG"
+    exit 1
+    ;;
+esac
+rm -f "$CONTEXT_CONFIG"
+
+# `list <server> -b` must actually start the daemon, publish its endpoint, and
+# stop cleanly. This is the behavior `ps` is supposed to show as `__daemon`.
+echo
+echo "== background service =="
+DAEMON_DIR="$(mktemp -d)"
+DAEMON_CONFIG="$(mktemp)"
+cat >"$DAEMON_CONFIG" <<'JSON'
+{
+  "mcpServers": {
+    "echo": {"command": "python3", "args": ["tests/fixtures/echo_server.py"]}
+  }
+}
+JSON
+# Code mode -b must start and use the daemon, for both the line DSL and JS.
+CODE_B_OUTPUT="$(XDG_RUNTIME_DIR="$DAEMON_DIR" MCPBOX_CONFIG="$DAEMON_CONFIG" \
+  "$BIN" code -b -e 'r = echo.echo name=code-b count=2
+$r.name')"
+printf '%s\n' "$CODE_B_OUTPUT" | grep -q 'code-b' || {
+  echo "error: code -b did not use the background service: $CODE_B_OUTPUT" >&2
+  rm -rf "$DAEMON_DIR" "$DAEMON_CONFIG"
+  exit 1
+}
+if [ ! -f "$DAEMON_DIR/mcpbox/endpoint.json" ]; then
+  echo "error: code -b did not start the background service" >&2
+  rm -rf "$DAEMON_DIR" "$DAEMON_CONFIG"
+  exit 1
+fi
+CODE_JS_B_OUTPUT="$(XDG_RUNTIME_DIR="$DAEMON_DIR" MCPBOX_CONFIG="$DAEMON_CONFIG" \
+  "$BIN" code --js -b -e '
+var r = await call("echo.echo", { name: "js-b", count: 2 });
+console.log(r.name);
+')"
+printf '%s\n' "$CODE_JS_B_OUTPUT" | grep -q 'js-b' || {
+  echo "error: code --js -b did not use the background service: $CODE_JS_B_OUTPUT" >&2
+  rm -rf "$DAEMON_DIR" "$DAEMON_CONFIG"
+  exit 1
+}
+# `list` accepts -b on either side of the server name.
+XDG_RUNTIME_DIR="$DAEMON_DIR" MCPBOX_CONFIG="$DAEMON_CONFIG" \
+  "$BIN" list -b echo >/dev/null
+
+XDG_RUNTIME_DIR="$DAEMON_DIR" "$BIN" stop all >/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ ! -f "$DAEMON_DIR/mcpbox/endpoint.json" ] && break
+  sleep 0.2
+done
+if [ -f "$DAEMON_DIR/mcpbox/endpoint.json" ]; then
+  echo "error: stop all did not stop the background service" >&2
+  rm -rf "$DAEMON_DIR" "$DAEMON_CONFIG"
+  exit 1
+fi
+rm -rf "$DAEMON_DIR" "$DAEMON_CONFIG"
+
 echo
 echo "== HTTP transport =="
 MARKER="$(mktemp)"

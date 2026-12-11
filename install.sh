@@ -128,7 +128,7 @@ if [ "$verify" = 1 ]; then
       (cd "$tmp" && shasum -a 256 -c "$asset.sha256" >/dev/null) ||
         err "checksum verification failed for $asset"
     else
-      say "mcpbox: warning: no sha256sum/shasum available, skipping verification"
+      err "no sha256sum or shasum available to verify $asset; re-run with --no-verify to install without verification"
     fi
   else
     err "no checksum published for $asset; re-run with --no-verify to download without verification"
