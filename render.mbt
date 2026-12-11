@@ -107,7 +107,9 @@ pub fn coerce_value(raw : String, schema : Json?) -> Json {
           }
           Json::array(items)
         }
-        "object" => @json.parse(raw) catch { _ => Json::string(raw) }
+        // JSONC, so an inline object may carry comments or a trailing comma
+        // just like `key:=<json>` does.
+        "object" => parse_jsonc(raw) catch { _ => Json::string(raw) }
         _ => Json::string(raw)
       }
   }
@@ -192,16 +194,6 @@ fn render_server_names(servers : Array[Server]) -> String {
     names.push(server.name)
   }
   names.join("\n")
-}
-
-///|
-/// The JSON view of configured servers without contacting any of them.
-fn render_servers_json(servers : Array[Server]) -> String {
-  let items : Array[Json] = []
-  for server in servers {
-    items.push(server_to_json(server))
-  }
-  Json::object({ "servers": Json::array(items) }).stringify(indent=2)
 }
 
 ///|
@@ -302,9 +294,18 @@ fn render_call_output(result : CallResult, opts : Options) -> String {
   }
   if opts.raw {
     let out = StringBuilder()
+    let mut wrote = false
     for block in result.content {
       match block {
-        Text(text) => out.write_string(text)
+        Text(text) => {
+          // Several text blocks are separate pieces of output; without a
+          // separator they would run together into one word.
+          if wrote {
+            out.write_string("\n")
+          }
+          out.write_string(text)
+          wrote = true
+        }
         _ => ()
       }
     }

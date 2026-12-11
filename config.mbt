@@ -9,10 +9,14 @@
 ///|
 /// One config file mcpbox knows how to read. `key` is the object that holds
 /// the server map: `mcpServers` everywhere except VS Code, which uses
-/// `servers`.
+/// `servers`. `explicit` marks `MCPBOX_CONFIG`, whose errors are fatal;
+/// `project` marks a file read from the working directory, which is only
+/// trusted when the user opts in.
 priv struct Candidate {
   path : String
   key : String
+  explicit : Bool
+  project : Bool
 }
 
 ///|
@@ -141,6 +145,20 @@ fn config_home() -> String {
 }
 
 ///|
+/// Whether the user trusts config files found in the working directory. A
+/// cloned repository can carry one, and its stdio entries run commands, so
+/// they are ignored unless `MCPBOX_TRUST_PROJECT` is set to a true-ish value.
+fn project_config_trusted() -> Bool {
+  match @env.get_env_var("MCPBOX_TRUST_PROJECT") {
+    Some(value) => {
+      let flag = value.trim().to_lower()
+      flag == "1" || flag == "true" || flag == "yes"
+    }
+    None => false
+  }
+}
+
+///|
 /// Candidate config files in precedence order: the first definition of a name
 /// wins. Project-local files come before user-wide ones, and mcpbox's own
 /// files before the ones imported from other clients.
@@ -152,13 +170,21 @@ fn config_candidates() -> Array[Candidate] {
   // `~` so a quoted `--config`-style value works the same as the layers below.
   match @env.get_env_var("MCPBOX_CONFIG") {
     Some(path) if path.trim().length() > 0 =>
-      candidates.push({ path: resolve_config_path(path), key: "mcpServers", })
+      candidates.push({
+        path: resolve_config_path(path),
+        key: "mcpServers",
+        explicit: true,
+        project: false,
+      })
     _ => ()
   }
+  // Project-local files are attacker-controlled in a cloned repository. They
+  // stay in the list so `load_config` can warn about them, but are only read
+  // when the user opted in.
   for
     path in [
       "./mcpbox.json", "./.mcpbox.json", "./config/mcpbox.json", "./.mcpbox/config.json",
-      "./.cursor/mcp.json", "./.vscode/mcp.json",
+      "./.mcp.json", "./.cursor/mcp.json", "./.vscode/mcp.json",
     ] {
     candidates.push({
       path,
@@ -167,23 +193,51 @@ fn config_candidates() -> Array[Candidate] {
       } else {
         "mcpServers"
       },
+      explicit: false,
+      project: true,
     })
   }
-  candidates.push({ path: "\{home}/.mcpbox.json", key: "mcpServers", })
-  candidates.push({ path: "\{xdg}/mcpbox/config.json", key: "mcpServers", })
-  candidates.push({ path: "\{home}/.cursor/mcp.json", key: "mcpServers", })
-  candidates.push({ path: "\{home}/.claude.json", key: "mcpServers", })
+  candidates.push({
+    path: "\{home}/.mcpbox.json",
+    key: "mcpServers",
+    explicit: false,
+    project: false,
+  })
+  candidates.push({
+    path: "\{xdg}/mcpbox/config.json",
+    key: "mcpServers",
+    explicit: false,
+    project: false,
+  })
+  candidates.push({
+    path: "\{home}/.cursor/mcp.json",
+    key: "mcpServers",
+    explicit: false,
+    project: false,
+  })
+  candidates.push({
+    path: "\{home}/.claude.json",
+    key: "mcpServers",
+    explicit: false,
+    project: false,
+  })
   candidates.push({
     path: "\{home}/.codeium/windsurf/mcp_config.json",
     key: "mcpServers",
+    explicit: false,
+    project: false,
   })
   candidates.push({
-    path: "\{home}/.config/Claude/claude_desktop_config.json",
+    path: "\{xdg}/Claude/claude_desktop_config.json",
     key: "mcpServers",
+    explicit: false,
+    project: false,
   })
   candidates.push({
     path: "\{home}/Library/Application Support/Claude/claude_desktop_config.json",
     key: "mcpServers",
+    explicit: false,
+    project: false,
   })
   candidates
 }
@@ -334,12 +388,28 @@ pub fn expand_env(text : String) -> String {
           Some((name, fallback)) => (name.to_owned(), Some(fallback.to_owned()))
           None => (expr, None)
         }
-        match @env.get_env_var(name) {
-          Some(value) => out.write_string(value)
-          None =>
-            match fallback {
-              Some(value) => out.write_string(value)
-              None => ()
+        // `${env:VAR}` is the form Claude Code configs use for an environment
+        // variable. A `:`-prefixed name mcpbox does not know (`input:...`,
+        // editor UI values) is kept literally: silently turning it into an
+        // empty string would corrupt the argument.
+        let var_name = if name.has_prefix("env:") {
+          Some(name.exact_view(start=4).to_owned())
+        } else if name.contains(":") {
+          None
+        } else {
+          Some(name)
+        }
+        match var_name {
+          None => out.write_string("${" + expr + "}")
+          Some(var_name) =>
+            match @env.get_env_var(var_name) {
+              // `:-` covers unset *and* empty, the way a shell treats it.
+              Some(value) if value.length() > 0 => out.write_string(value)
+              _ =>
+                match fallback {
+                  Some(value) => out.write_string(value)
+                  None => ()
+                }
             }
         }
         i = j + 1
@@ -508,24 +578,111 @@ pub fn servers_from_document(
 }
 
 ///|
-/// Load every server mcpbox can find. Names are deduplicated with the first
-/// definition winning, matching the precedence of `config_candidates`.
-pub async fn load_servers() -> Array[Server] raise McpError {
+/// Read one config file. `Ok(None)` means it is not there; the error text is
+/// reported by the caller, which knows whether the file was explicit.
+async fn read_config_file(path : String) -> Result[String?, String] {
+  let exists = @fs.exists(path) catch { _ => false }
+  if !exists {
+    return Ok(None)
+  }
+  let data = @fs.read_file(path) catch { e => return Err(e.to_string()) }
+  let text = data.text() catch { e => return Err(e.to_string()) }
+  Ok(Some(text))
+}
+
+///|
+/// Parse one config document, reporting a broken file as error text instead
+/// of raising so one bad import cannot hide every other file.
+fn parse_config_file(
+  text : String,
+  key : String,
+  path : String,
+) -> Result[Array[Server], String] {
+  let document = parse_jsonc(text) catch { e => return Err(error_text(e)) }
+  let found = servers_from_document(document, key, path) catch {
+    e => return Err(error_text(e))
+  }
+  Ok(found)
+}
+
+///|
+/// Warn about a config file that was skipped. A broken import should not make
+/// every other file unusable, but it must not be silent either.
+async fn config_warn(message : String) -> Unit {
+  // The message can name a config path; do not let it drive the terminal.
+  let safe = if mcpbox_is_tty(2) {
+    sanitize_for_terminal(message)
+  } else {
+    message
+  }
+  @stdio.stderr.write("mcpbox: " + safe + "\n") catch {
+    _ => ()
+  }
+}
+
+///|
+/// Load every server mcpbox can find, plus the config files that contributed.
+/// Names are deduplicated with the first definition winning, matching the
+/// precedence of `config_candidates`. A broken discovered file is skipped
+/// with a warning; a broken `MCPBOX_CONFIG` file is fatal, because the user
+/// asked for that file specifically.
+pub async fn load_config() -> (Array[(String, Int32)], Array[Server]) raise Error {
+  let files : Array[(String, Int32)] = []
   let servers : Array[Server] = []
   let seen : Map[String, Unit] = Map([])
+  let trusted = project_config_trusted()
+  let mut warned_untrusted = false
   for candidate in config_candidates() {
     let path = resolve_config_path(candidate.path)
-    let exists = @fs.exists(path) catch { _ => false }
-    if !exists {
+    if candidate.project && !trusted {
+      if !warned_untrusted {
+        let exists = @fs.exists(path) catch { _ => false }
+        if exists {
+          warned_untrusted = true
+          config_warn(
+            "ignoring project config '" +
+            path +
+            "'; set MCPBOX_TRUST_PROJECT=1 to read project-local configs",
+          )
+        }
+      }
       continue
     }
-    let text = @fs.read_file(path).text() catch {
-      e => raise fail("cannot read \{path}: \{e.to_string()}")
+    let mut present = true
+    let text = match read_config_file(path) {
+      Ok(Some(text)) => text
+      Ok(None) => {
+        present = false
+        ""
+      }
+      Err(message) =>
+        if candidate.explicit {
+          raise fail("cannot read \{path}: \{message}")
+        } else {
+          config_warn("skipping '\{path}': \{message}")
+          present = false
+          ""
+        }
     }
-    let document = parse_jsonc(text) catch {
-      e => raise fail("\{path}: \{error_text(e)}")
+    if !present {
+      continue
     }
-    let found = servers_from_document(document, candidate.key, path)
+    let mut parsed = true
+    let found = match parse_config_file(text, candidate.key, path) {
+      Ok(found) => found
+      Err(message) =>
+        if candidate.explicit {
+          raise fail("\{path}: \{message}")
+        } else {
+          config_warn("skipping '\{path}': \{message}")
+          parsed = false
+          []
+        }
+    }
+    if !parsed {
+      continue
+    }
+    files.push((path, found.length()))
     for server in found {
       if !seen.contains(server.name) {
         seen[server.name] = ()
@@ -533,28 +690,20 @@ pub async fn load_servers() -> Array[Server] raise McpError {
       }
     }
   }
+  (files, servers)
+}
+
+///|
+/// Load every server mcpbox can find.
+pub async fn load_servers() -> Array[Server] raise Error {
+  let (_, servers) = load_config()
   servers
 }
 
 ///|
 /// The config files that exist on this machine, in precedence order, with the
 /// number of servers each contributes. Used by `mcpbox config`.
-pub async fn config_files() -> Array[(String, Int32)] raise McpError {
-  let out : Array[(String, Int32)] = []
-  for candidate in config_candidates() {
-    let path = resolve_config_path(candidate.path)
-    let exists = @fs.exists(path) catch { _ => false }
-    if !exists {
-      continue
-    }
-    let text = @fs.read_file(path).text() catch {
-      e => raise fail("cannot read \{path}: \{e.to_string()}")
-    }
-    let document = parse_jsonc(text) catch {
-      e => raise fail("\{path}: \{error_text(e)}")
-    }
-    let found = servers_from_document(document, candidate.key, path)
-    out.push((path, found.length()))
-  }
-  out
+pub async fn config_files() -> Array[(String, Int32)] raise Error {
+  let (files, _) = load_config()
+  files
 }

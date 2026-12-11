@@ -26,6 +26,8 @@
 #                               lib/libcrypto.a). Skips the OpenSSL build.
 #   MCPBOX_OPENSSL_VERSION      version to download when building (default 3.5.4)
 #   MCPBOX_OPENSSL_TARBALL      use this tarball instead of downloading
+#   MCPBOX_OPENSSL_SHA256       expected SHA-256 of the OpenSSL tarball; when
+#                               unset the download is not verified
 #   MCPBOX_OPENSSL_OPENSLLDIR   runtime CA store to bake in (default /etc/ssl)
 #
 # Requires: musl-tools (Debian/Ubuntu: `apt-get install musl-tools`), plus
@@ -116,6 +118,22 @@ if [ -z "$openssl_prefix" ]; then
       curl -fsSL -o "$tarball" \
         "https://github.com/openssl/openssl/releases/download/openssl-$openssl_version/openssl-$openssl_version.tar.gz" ||
         die "could not download OpenSSL $openssl_version (set MCPBOX_OPENSSL_TARBALL)"
+    fi
+    # The tarball is compiled and linked into every released binary, so a
+    # substituted download would silently become part of the artifact. A
+    # pinned digest is optional because the version can be bumped without
+    # touching this script, but an unverified download is called out.
+    if [ -n "${MCPBOX_OPENSSL_SHA256:-}" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tarball" | awk '{print $1}')"
+      else
+        actual="$(shasum -a 256 "$tarball" | awk '{print $1}')"
+      fi
+      [ "$actual" = "$MCPBOX_OPENSSL_SHA256" ] ||
+        die "OpenSSL tarball checksum mismatch: expected $MCPBOX_OPENSSL_SHA256, got $actual"
+      say "mcpbox: verified the OpenSSL tarball checksum"
+    else
+      say "mcpbox: warning: MCPBOX_OPENSSL_SHA256 is not set; the OpenSSL tarball is not verified"
     fi
     tar -xzf "$tarball" -C "$work"
   fi

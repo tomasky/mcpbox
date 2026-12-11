@@ -3,13 +3,14 @@
 // It discovers MCP servers from the usual config locations, connects to them
 // over stdio or Streamable HTTP, and lists or calls their tools from a shell,
 // a script or an agent. The design is deliberately closer to a small UNIX
-// utility than to a framework: one process, no daemon, no background state.
+// utility than to a framework: one process, with an optional opt-in service
+// that keeps sessions warm between commands.
 //
 // https://docs.moonbitlang.com/en/latest/toolchain/moon/module.html
 
 name = "kupas/mcpbox"
 
-version = "0.3.0"
+version = "0.4.0"
 
 readme = "README.mbt.md"
 
@@ -32,6 +33,6 @@ preferred_target = "native"
 
 import {
   "moonbitlang/async@0.22.11",
-  "moonbitlang/x@0.5.9",
-  "justjavac/quickjs@0.2.0",
+  "moonbitlang/x@0.5.10",
+  "justjavac/quickjs@0.2.4",
 }

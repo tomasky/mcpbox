@@ -34,11 +34,32 @@ priv struct ServerReport {
 }
 
 ///|
-/// Write one line to standard output. A closed pipe (`mcpbox list | head`) is
-/// not an error worth reporting.
+/// Whether a write to stdout failed for a reason other than a closed pipe.
+priv struct OutputState {
+  mut failed : Bool
+}
+
+///|
+let output_state : OutputState = { failed: false, }
+
+///|
+/// Whether an output error is just the reader closing the pipe
+/// (`mcpbox list | head`), which is not worth reporting.
+fn is_closed_pipe(error : Error) -> Bool {
+  let text = error_text(error).to_lower()
+  text.contains("broken pipe") || text.contains("epipe")
+}
+
+///|
+/// Write one line to standard output. A closed pipe is not an error worth
+/// reporting, but a real failure (a full disk, say) must still change the exit
+/// status, so it is remembered for `main_cli`.
 async fn print_line(text : String) -> Unit {
-  @stdio.stdout.write(text + "\n") catch {
-    _ => ()
+  // Server-supplied text reaches the terminal here; drop escapes when the
+  // reader is a terminal, but keep piped output byte-for-byte intact.
+  let safe = if mcpbox_is_tty(1) { sanitize_for_terminal(text) } else { text }
+  @stdio.stdout.write(safe + "\n") catch {
+    error => if !is_closed_pipe(error) { output_state.failed = true }
   }
 }
 
@@ -75,8 +96,10 @@ fn parse_seconds(text : String) -> Int32 raise McpError {
 
 ///|
 /// Split a command string the way a shell would, honouring single and double
-/// quotes. Used by `--stdio "npx -y server"`.
-fn shell_split(command : String) -> Array[String] {
+/// quotes and backslash escapes. Used by `--stdio "npx -y server"`. A quote or
+/// escape that never closes is an error: silently accepting it would send a
+/// truncated command.
+fn shell_split(command : String) -> Array[String] raise McpError {
   let parts : Array[String] = []
   let current = StringBuilder()
   let chars = command.to_array()
@@ -86,14 +109,43 @@ fn shell_split(command : String) -> Array[String] {
   let mut has_content = false
   while i < chars.length() {
     let c = chars[i]
+    if in_quote && quote_char == '\'' {
+      // Inside single quotes everything is literal, backslash included.
+      if c == '\'' {
+        in_quote = false
+      } else {
+        current.write_char(c)
+      }
+      has_content = true
+      i += 1
+      continue
+    }
     if in_quote {
+      if c == '\\' && i + 1 < chars.length() {
+        current.write_char(chars[i + 1])
+        has_content = true
+        i += 2
+        continue
+      }
       if c == quote_char {
         in_quote = false
       } else {
         current.write_char(c)
       }
       has_content = true
-    } else if c == '"' || c == '\'' {
+      i += 1
+      continue
+    }
+    if c == '\\' {
+      if i + 1 >= chars.length() {
+        raise fail("the command ends with a trailing backslash")
+      }
+      current.write_char(chars[i + 1])
+      has_content = true
+      i += 2
+      continue
+    }
+    if c == '"' || c == '\'' {
       in_quote = true
       quote_char = c
       has_content = true
@@ -108,6 +160,9 @@ fn shell_split(command : String) -> Array[String] {
       has_content = true
     }
     i += 1
+  }
+  if in_quote {
+    raise fail("unclosed " + quote_char.to_string() + " quote in the command")
   }
   if has_content {
     parts.push(current.to_string())
@@ -373,6 +428,37 @@ fn split_target(
 }
 
 ///|
+/// Split a `server.tool` target, preferring the longest prefix that names a
+/// configured server so a server whose name contains dots stays addressable.
+/// Without a match this falls back to `split_target`, whose first-dot split
+/// keeps the unknown name the user typed in the error message.
+fn resolve_target(
+  target : String,
+  servers : Array[Server],
+  has_adhoc : Bool,
+) -> (String, String) raise McpError {
+  let chars = target.to_array()
+  let mut best : (String, String)? = None
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '.' {
+      let server_name = target[0:i].to_owned()
+      let tool_name = target[i + 1:].to_owned()
+      if server_name.length() > 0 &&
+        tool_name.length() > 0 &&
+        find_server(servers, server_name) is Some(_) {
+        best = Some((server_name, tool_name))
+      }
+    }
+    i += 1
+  }
+  match best {
+    Some(pair) => pair
+    None => split_target(target, has_adhoc)
+  }
+}
+
+///|
 /// Find a tool by name.
 fn find_tool(tools : Array[Tool], name : String) -> Tool? {
   for tool in tools {
@@ -420,8 +506,8 @@ async fn fetch_server(
 /// `mcpbox list [server ...] [--all]`
 ///
 /// Without `--all`, no server is started: the default path only prints the
-/// configured names so discovery stays instant, unless `-b` was given. `--all`
-/// opts into connecting to every server and showing its tools.
+/// configured names so discovery stays instant, unless `-b` or `--json` was
+/// given. `--all` and `--json` connect to every server and show its tools.
 async fn cmd_list(args : Array[String]) -> Unit raise Error {
   let opts = parse_options(args)
   if opts.help {
@@ -433,26 +519,26 @@ async fn cmd_list(args : Array[String]) -> Unit raise Error {
   }
   let has_adhoc = adhoc_server(opts) is Some(_)
   let servers = resolve_servers(opts)
-  if !opts.all_servers && !has_adhoc && opts.positional.length() == 0 {
+  if !opts.all_servers &&
+    !has_adhoc &&
+    opts.positional.length() == 0 &&
+    !opts.json {
     // `-b` asks for the keep-alive service even when this command only prints
-    // names: warming the servers up before the first call is the whole point
-    // of the flag, and the help text promises it does that here too.
+    // names. Starting the service alone would leave every session cold, so the
+    // servers are also fetched through it; failures do not hide the names.
     if opts.background {
-      ignore(daemon_for_command(opts))
+      let daemon = daemon_for_command(opts)
+      let tasks : Array[async () -> ServerReport] = []
+      for server in servers {
+        tasks.push(() => fetch_server(server, opts, daemon))
+      }
+      ignore(@async.all(tasks))
     }
     if servers.length() == 0 {
-      if opts.json {
-        print_line(Json::object({ "servers": Json::array([]) }).stringify())
-      } else {
-        print_line("no MCP servers configured")
-      }
+      print_line("no MCP servers configured")
       return
     }
-    if opts.json {
-      print_line(render_servers_json(servers))
-    } else {
-      print_line(render_server_names(servers))
-    }
+    print_line(render_server_names(servers))
     return
   }
   let selected : Array[Server] = []
@@ -502,6 +588,17 @@ async fn cmd_list(args : Array[String]) -> Unit raise Error {
   } else {
     print_line(render_reports_text(reports, opts))
   }
+  // A listing where every server failed is a failed listing; the per-server
+  // errors were already printed, but the exit status must say so too.
+  let mut reachable = false
+  for report in reports {
+    if report.error is None {
+      reachable = true
+    }
+  }
+  if reports.length() > 0 && !reachable {
+    raise fail("no server could be reached")
+  }
 }
 
 ///|
@@ -517,7 +614,11 @@ async fn cmd_call(args : Array[String]) -> Unit raise Error {
   }
   let servers = resolve_servers(opts)
   let has_adhoc = adhoc_server(opts) is Some(_)
-  let (server_name, tool_name) = split_target(opts.positional[0], has_adhoc)
+  let (server_name, tool_name) = resolve_target(
+    opts.positional[0],
+    servers,
+    has_adhoc,
+  )
   let server = match find_server(servers, server_name) {
     Some(server) => server
     None =>
@@ -615,8 +716,13 @@ async fn cmd_config(args : Array[String]) -> Unit raise Error {
     print_line(help_text())
     return
   }
-  let files = config_files()
-  let all_servers = resolve_servers(opts)
+  // One pass over the config: `config_files` and `load_servers` would each
+  // read and parse every file again.
+  let (files, loaded) = load_config()
+  let all_servers = match adhoc_server(opts) {
+    Some(server) => [server]
+    None => loaded
+  }
   let servers : Array[Server] = []
   for server in all_servers {
     if server_matches_filters(server.name, opts.positional) {
@@ -703,7 +809,7 @@ pub fn help_text() -> String {
   out.write_string("\n")
   out.write_string("Commands:\n")
   out.write_string(
-    "  list [server ...]              list configured server names; --all shows tools\n",
+    "  list [server ...]              list server names; --all/--json show tools\n",
   )
   out.write_string(
     "  call <server>.<tool> [args]    call a tool; args are key=value pairs\n",
@@ -724,8 +830,12 @@ pub fn help_text() -> String {
   out.write_string("  help                           show this help\n")
   out.write_string("\n")
   out.write_string("Options:\n")
-  out.write_string("  --json                 machine-readable output\n")
-  out.write_string("  --brief                names only, for list\n")
+  out.write_string(
+    "  --json                 machine-readable output; list --json connects\n",
+  )
+  out.write_string(
+    "  --brief                one line per server instead of the full table\n",
+  )
   out.write_string(
     "  --no-docs              signatures without tool documentation\n",
   )
@@ -733,7 +843,7 @@ pub fn help_text() -> String {
     "  --all                  with list, start every server and show its tools\n",
   )
   out.write_string(
-    "  -b, --background       start daemon and keep server sessions alive\n",
+    "  -b, --background       start the service and warm every server session\n",
   )
   out.write_string("  -q, --quiet            hide startup messages on stderr\n")
   out.write_string("  --raw                  text content only, for call\n")
@@ -778,7 +888,9 @@ pub fn help_text() -> String {
   out.write_string(
     "  Cursor, Claude Code/Desktop, Windsurf and VS Code. Set MCPBOX_CONFIG to\n",
   )
-  out.write_string("  override.\n")
+  out.write_string(
+    "  override. Project-local files need MCPBOX_TRUST_PROJECT=1.\n",
+  )
   out.write_string(
     "  config filters match name substrings; * and ? are wildcards.\n",
   )

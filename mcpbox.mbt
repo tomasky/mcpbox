@@ -19,7 +19,12 @@ pub async fn main_cli() -> Unit {
       // way a shell reports Ctrl-C, with 128 + SIGINT.
       let interrupted = mcpbox_js_interrupted() != 0
       let message = if interrupted { "interrupted" } else { error_text(error) }
-      @stdio.stderr.write("mcpbox: \{message}\n") catch {
+      let safe = if mcpbox_is_tty(2) {
+        sanitize_for_terminal(message)
+      } else {
+        message
+      }
+      @stdio.stderr.write("mcpbox: \{safe}\n") catch {
         _ => ()
       }
       if interrupted {
@@ -29,5 +34,14 @@ pub async fn main_cli() -> Unit {
       }
     }
   }
-  mcpbox_exit(code)
+  // A write to stdout that failed for a real reason means the caller saw
+  // incomplete output; do not report success on top of it.
+  if output_state.failed && code == 0 {
+    @stdio.stderr.write("mcpbox: cannot write to standard output\n") catch {
+      _ => ()
+    }
+    mcpbox_exit(1)
+  } else {
+    mcpbox_exit(code)
+  }
 }

@@ -190,3 +190,23 @@ test "shell_split honours quotes" {
   assert_eq(shell_split("sh -c \"echo hi\"").join("|"), "sh|-c|echo hi")
   assert_eq(shell_split("a 'b c' d").join("|"), "a|b c|d")
 }
+
+///|
+test "shell_split honours escapes and rejects unclosed quotes" {
+  assert_eq(shell_split("a\\ b").join("|"), "a b")
+  assert_eq(shell_split("\"a\\\"b\"").join("|"), "a\"b")
+  let unclosed = try {
+    ignore(shell_split("a \"b"))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(unclosed)
+  let trailing = try {
+    ignore(shell_split("a\\"))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(trailing)
+}

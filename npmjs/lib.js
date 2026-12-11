@@ -171,20 +171,25 @@ async function downloadTo(url, dest) {
 }
 
 // Verify against the `<asset>.sha256` published next to the binary. A missing
-// checksum is a warning, not a failure, so older releases keep working.
+// or malformed checksum is a failure: downloading an unverified executable is
+// exactly what the checksum exists to prevent. MCPBOX_NO_VERIFY opts out.
 async function verify(dest, url, log) {
   if (process.env.MCPBOX_NO_VERIFY) return;
   let published;
   try {
     published = (await fetchText(`${url}.sha256`)).trim();
   } catch {
-    log(`mcpbox: warning: no checksum published for ${path.basename(url)}`);
-    return;
+    throw new Error(
+      `no checksum published for ${path.basename(url)}; ` +
+        "set MCPBOX_NO_VERIFY=1 to download without verification"
+    );
   }
   const expected = (published.split(/\s+/)[0] || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(expected)) {
-    log("mcpbox: warning: published checksum is not a SHA-256 digest");
-    return;
+    throw new Error(
+      `published checksum for ${path.basename(url)} is not a SHA-256 digest; ` +
+        "set MCPBOX_NO_VERIFY=1 to download without verification"
+    );
   }
   const actual = crypto.createHash("sha256").update(fs.readFileSync(dest)).digest("hex");
   if (actual !== expected) {

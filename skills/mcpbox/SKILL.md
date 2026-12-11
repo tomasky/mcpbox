@@ -8,6 +8,8 @@ description: Discover and call configured MCP tools from the terminal using mcpb
 Use the installed `mcpbox` binary. Do not build or install dependencies unless
 asked. Config discovery imports existing MCP settings from mcpbox, Cursor,
 Claude, Windsurf and VS Code; `MCPBOX_CONFIG` selects an explicit JSONC config.
+Project-local config files are ignored unless `MCPBOX_TRUST_PROJECT=1` is set,
+because a cloned repository can carry a config that runs commands.
 
 ## Discover before calling
 
@@ -20,11 +22,12 @@ mcpbox list --all
 
 `list` without arguments only prints configured server names and starts
 nothing. Use `list <server>` to start one server and show its tools, or
-`list --all` to start every configured server. These listing forms show
-signatures, tool descriptions and `@param` docs. Read them before choosing a
-tool or its arguments. Do not guess library identifiers or required fields. Use
-`--no-docs` for signatures only, `--brief` for server counts, or `--json` for
-structured tool schemas.
+`list --all` to start every configured server. `--json` also connects, so its
+`tools` array is never empty just because the listing was not asked to start
+anything. These listing forms show signatures, tool descriptions and `@param`
+docs. Read them before choosing a tool or its arguments. Do not guess library
+identifiers or required fields. Use `--no-docs` for signatures only,
+`--brief` for one line per server, or `--json` for structured tool schemas.
 
 ## Call tools
 
@@ -78,8 +81,9 @@ in a shell; a `$ref` that is only part of a value interpolates as text
 letters, digits and `_`; a field after the dot may contain `-`
 (`$r.library-id`), so `$r.b-c` is one field. `key:=<json>` may contain spaces
 (`meta:={"a": 1}`). The last
-call's value is printed unless a `$name` line prints explicitly (once per
-iteration); `--json` returns `{"result", "prints", "bindings"}`. A failing
+call's value is printed unless a `$name` line prints explicitly; a script that
+ends with `end` still prints the last call's value. `--json` returns
+`{"result", "prints", "bindings"}`. A failing
 call stops the script and exits nonzero: never re-run a script that may
 already have performed side effects.
 
@@ -113,7 +117,9 @@ mcpbox stop ct7
 
 `-b` / `--background` starts the optional per-user service and retains initialized
 MCP sessions. Later `list`/`call` commands reuse it without repeating `-b`.
-Without a running service and without `-b`, commands are one-shot.
+Without a running service and without `-b`, commands are one-shot. A timeout
+ends the wait, not the call: the service may still be running the tool, so do
+not retry a side-effecting call just because the client gave up.
 
 `stop ct7` closes warm sessions named ct7 across project scopes but leaves the
 service running. `stop all` closes every session and exits the service: use it
@@ -123,7 +129,8 @@ environment; changed settings cause a new session. Requests are serialized.
 
 Startup messages go to stderr. Use `--quiet` / `-q` to hide them; `--json`
 suppresses progress automatically. POSIX background state and `daemon.log` live
-in `$XDG_RUNTIME_DIR/mcpbox` or `~/.cache/mcpbox/run`. Logs may contain sensitive
+in `$XDG_RUNTIME_DIR/mcpbox` or `~/.cache/mcpbox/run`; the next start rotates
+the log to `daemon.log.1` once it exceeds 1 MiB. Logs may contain sensitive
 server output; do not print or share them without reviewing/redacting secrets.
 
 ## Ad-hoc servers

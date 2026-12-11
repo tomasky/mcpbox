@@ -84,10 +84,6 @@ test "discovery renders names only and does not include tools" {
     note: "",
   }
   assert_eq(render_server_names([alpha, beta]), "alpha\nbeta")
-  let json = render_servers_json([alpha, beta])
-  assert_true(json.contains("\"name\": \"alpha\""))
-  assert_true(json.contains("\"name\": \"beta\""))
-  assert_false(json.contains("\"tools\""))
 }
 
 ///|

@@ -277,7 +277,7 @@ pub fn render_instructions(text : String, indent : String) -> Array[String] {
     for i in 0..<499 {
       out.write_char(chars[i])
     }
-    out.write_string("…")
+    out.write_string("… (truncated)")
     out.to_string()
   } else {
     normalized
@@ -295,6 +295,27 @@ pub fn first_line(text : String) -> String {
 }
 
 ///|
+/// Strip C0/C1 control characters from text that goes to a terminal, keeping
+/// newlines and tabs. A malicious server can otherwise use ANSI escapes to
+/// rewrite the screen or OSC 52 to put text on the clipboard. Only used when
+/// stdout/stderr is a terminal: pipes get the bytes unchanged, and `--json`
+/// already escapes control characters.
+pub fn sanitize_for_terminal(text : String) -> String {
+  let out = StringBuilder(capacity=text.length().to_int())
+  for c in text.to_array() {
+    let code = c.to_int()
+    if code == 0x0A || code == 0x09 {
+      out.write_char(c)
+    } else if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
+      continue
+    } else {
+      out.write_char(c)
+    }
+  }
+  out.to_string()
+}
+
+///|
 /// A short transport label, e.g. `http` or `stdio`.
 pub fn transport_label(server : Server) -> String {
   match server.kind {
@@ -305,6 +326,52 @@ pub fn transport_label(server : Server) -> String {
 }
 
 ///|
+/// Whether an argument name looks like it carries a credential.
+fn secret_like(arg : String) -> Bool {
+  let lower = arg.to_lower()
+  lower.contains("token") ||
+  lower.contains("secret") ||
+  lower.contains("password") ||
+  lower.contains("api-key") ||
+  lower.contains("apikey") ||
+  lower.contains("api_key") ||
+  lower.contains("access-key") ||
+  lower.contains("access_key") ||
+  lower.contains("private-key") ||
+  lower.contains("private_key")
+}
+
+///|
+/// A stdio command line with credential-looking arguments hidden. A listing is
+/// routinely pasted into an issue or an agent transcript, so `--token abc`
+/// must not travel with it. `--token=abc` keeps the flag and hides the value.
+fn redact_stdio_args(args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut redact_next = false
+  for arg in args {
+    if redact_next {
+      out.push("<redacted>")
+      redact_next = false
+      continue
+    }
+    if secret_like(arg) {
+      match arg.split_once("=") {
+        Some((flag, _)) => out.push(flag.to_owned() + "=<redacted>")
+        None => {
+          out.push(arg)
+          redact_next = true
+        }
+      }
+    } else if arg.to_lower().contains("bearer ") {
+      out.push("<redacted>")
+    } else {
+      out.push(arg)
+    }
+  }
+  out
+}
+
+///|
 /// Where a server connects to, for a listing.
 pub fn transport_target(server : Server) -> String {
   match server.kind {
@@ -312,7 +379,7 @@ pub fn transport_target(server : Server) -> String {
       if spec.args.length() == 0 {
         spec.command
       } else {
-        spec.command + " " + spec.args.join(" ")
+        spec.command + " " + redact_stdio_args(spec.args).join(" ")
       }
     Http(spec) => spec.url
     Sse(spec) => spec.url
@@ -370,8 +437,11 @@ pub fn content_to_json(content : Content) -> Json {
         "mimeType": Json::string(mime_type),
         "data": Json::string(data),
       })
-    EmbeddedResource(resource) =>
-      Json::object({ "type": Json::string("resource"), "resource": resource })
+    EmbeddedResource(block) =>
+      // `block` is the whole `{"type":"resource",...}` content block, kept so
+      // annotations and `_meta` survive; returning it as-is avoids nesting the
+      // wrapper inside another one.
+      block
     Unknown(raw) => raw
   }
 }
@@ -392,6 +462,98 @@ pub fn call_result_to_json(result : CallResult) -> Json {
     None => ()
   }
   Json::object(fields)
+}
+
+///|
+/// Whether a text block already carries `value` as JSON. Servers commonly send
+/// a structured result twice — as text for older clients and as
+/// `structuredContent` — and printing both would show it twice.
+fn content_has_json(content : Array[Content], value : Json) -> Bool {
+  for block in content {
+    match block {
+      Text(text) => {
+        let parsed : Json? = Some(@json.parse(text)) catch { _ => None }
+        match parsed {
+          Some(parsed) => if parsed == value { return true }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// A one-line summary of an embedded resource block, keeping the raw JSON when
+/// the block does not have the expected shape.
+fn render_resource_content(block : Json) -> String {
+  let resource = match block {
+    Object(fields) =>
+      match fields.get("resource") {
+        Some(Object(resource)) => resource
+        _ => return "[resource] " + block.stringify()
+      }
+    _ => return "[resource] " + block.stringify()
+  }
+  let uri = match resource.get("uri") {
+    Some(String(uri)) => uri
+    _ => ""
+  }
+  let mime = match resource.get("mimeType") {
+    Some(String(mime)) => mime
+    _ => ""
+  }
+  let mut label = "[resource"
+  if uri.length() > 0 {
+    label = label + " " + uri
+  }
+  if mime.length() > 0 {
+    label = label + " (" + mime + ")"
+  }
+  label = label + "]"
+  match resource.get("text") {
+    Some(String(text)) => label + " " + text
+    _ =>
+      match resource.get("blob") {
+        Some(String(blob)) =>
+          label + " " + blob.length().to_string() + " base64 characters"
+        _ => label
+      }
+  }
+}
+
+///|
+/// A one-line summary for a content block mcpbox does not model, so the common
+/// `resource_link` kind stays readable instead of raw JSON.
+fn render_unknown_content(raw : Json) -> String {
+  match raw {
+    Object(fields) =>
+      match fields.get("type") {
+        Some(String("resource_link")) => {
+          let name = match fields.get("name") {
+            Some(String(name)) => name
+            _ => ""
+          }
+          let uri = match fields.get("uri") {
+            Some(String(uri)) => uri
+            _ => ""
+          }
+          let mut label = "[resource_link"
+          if name.length() > 0 {
+            label = label + " " + name
+          }
+          label = label + "]"
+          if uri.length() > 0 {
+            label + " " + uri
+          } else {
+            label
+          }
+        }
+        _ => raw.stringify()
+      }
+    _ => raw.stringify()
+  }
 }
 
 ///|
@@ -427,29 +589,30 @@ pub fn render_call_result(result : CallResult) -> String {
         )
         wrote = true
       }
-      EmbeddedResource(resource) => {
+      EmbeddedResource(block) => {
         if wrote {
           out.write_string("\n")
         }
-        out.write_string("[resource] " + resource.stringify())
+        out.write_string(render_resource_content(block))
         wrote = true
       }
       Unknown(raw) => {
         if wrote {
           out.write_string("\n")
         }
-        out.write_string(raw.stringify())
+        out.write_string(render_unknown_content(raw))
         wrote = true
       }
     }
   }
   match result.structured {
-    Some(structured) => {
-      if wrote {
-        out.write_string("\n")
+    Some(structured) =>
+      if !content_has_json(result.content, structured) {
+        if wrote {
+          out.write_string("\n")
+        }
+        out.write_string(structured.stringify(indent=2))
       }
-      out.write_string(structured.stringify(indent=2))
-    }
     None => ()
   }
   out.to_string()

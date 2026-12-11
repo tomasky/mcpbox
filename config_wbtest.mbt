@@ -268,3 +268,17 @@ test "servers_from_document resolves a relative cwd" {
     _ => abort("expected a stdio server")
   }
 }
+
+///|
+test "expand_env accepts the env: form and keeps unknown prefixes" {
+  @env.set_env_var("MCPBOX_TEST_VAR", "hello")
+  assert_eq(expand_env("${env:MCPBOX_TEST_VAR}"), "hello")
+  assert_eq(expand_env("${env:MCPBOX_TEST_MISSING:-fallback}"), "fallback")
+  // An empty variable triggers the `:-` fallback, the way a shell treats it.
+  @env.set_env_var("MCPBOX_TEST_EMPTY", "")
+  assert_eq(expand_env("${MCPBOX_TEST_EMPTY:-fallback}"), "fallback")
+  // Editor input variables are not environment variables; keep them literal.
+  assert_eq(expand_env("${input:workspaceFolder}"), "${input:workspaceFolder}")
+  @env.unset_env_var("MCPBOX_TEST_VAR")
+  @env.unset_env_var("MCPBOX_TEST_EMPTY")
+}

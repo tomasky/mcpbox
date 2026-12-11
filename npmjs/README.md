@@ -14,14 +14,17 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
 `mcpbox` discovers the MCP servers you already have configured — in `mcpbox`
 files, Cursor, Claude Code/Desktop, Windsurf or VS Code — connects to them over
 stdio, Streamable HTTP or the legacy HTTP+SSE transport, and lists or calls
-their tools from a shell, a script or an agent. One process, no daemon, no background state.
+their tools from a shell, a script or an agent. Commands are one-shot by
+default; an optional `-b` service keeps sessions warm between them.
 
 ## Usage
 
 ### Discovering tools
 
-`mcpbox list` connects to every configured server in parallel and prints the
-tools each one advertises, with signatures:
+`mcpbox list --all` connects to every configured server in parallel and prints
+the tools each one advertises, with signatures. `mcpbox list` alone prints only
+the configured names and starts nothing; `--json` always connects, because a
+machine-readable listing is expected to carry the tools:
 
 ```console
 $ mcpbox list
@@ -33,9 +36,10 @@ context7       https://mcp.context7.com/mcp  [context7 1.0.0]
 
 - `mcpbox list github` only lists the named servers; repeat a name to select
   several.
-- `mcpbox list --json` prints machine-readable output: `{"servers":[...]}` with
-  each server's identity, `serverInfo`, `tools` and, on failure, an `error`
-  field.
+- `mcpbox list --json` connects to the servers and prints machine-readable
+  output: `{"servers":[...]}` with each server's identity, `serverInfo`,
+  `tools` and, on failure, an `error` field. Unlike the plain listing, `--json`
+  never skips the connection, so `tools` is always present.
 - `mcpbox list --brief` prints one line per server instead of the full tool
   table.
 - A server that fails to start is reported as an error entry without hiding the
@@ -163,7 +167,7 @@ Precedence, first definition of a name wins:
 
 1. `$MCPBOX_CONFIG`
 2. `./mcpbox.json`, `./.mcpbox.json`, `./config/mcpbox.json`, `./.mcpbox/config.json`
-3. `./.cursor/mcp.json`, `./.vscode/mcp.json`
+3. `./.mcp.json`, `./.cursor/mcp.json`, `./.vscode/mcp.json`
 4. `~/.mcpbox.json`
 5. `~/.config/mcpbox/config.json`
 6. `~/.cursor/mcp.json`, `~/.claude.json`,
@@ -171,9 +175,16 @@ Precedence, first definition of a name wins:
    `~/.config/Claude/claude_desktop_config.json`,
    `~/Library/Application Support/Claude/claude_desktop_config.json`
 
-String values support `${VAR}` and `${VAR:-fallback}` placeholders, and an
-explicit stdio `cwd` is resolved against the config file that declares it, so
-relative paths do not depend on the directory `mcpbox` was launched from.
+Project-local files (layers 2 and 3) are ignored unless `MCPBOX_TRUST_PROJECT=1`
+is set, because a cloned repository can carry one and its stdio entries run
+commands. `$MCPBOX_CONFIG` is always read. A discovered file that fails to
+parse is skipped with a warning.
+
+String values support `${VAR}`, `${VAR:-fallback}`, and `${env:VAR}`;
+`${input:...}` and other editor placeholders are kept literally. `:-` applies
+when the variable is unset or empty. An explicit stdio `cwd` is resolved
+against the config file that declares it, so relative paths do not depend on
+the directory `mcpbox` was launched from.
 
 Run `mcpbox help` for the full option list.
 
@@ -232,6 +243,11 @@ The downloaded binary is kept outside the package, so reinstalling or clearing
 | `MCPBOX_FORCE_DOWNLOAD` | Re-download even if the cached binary exists |
 | `MCPBOX_SKIP_DOWNLOAD` | Never download; fail if the binary is absent |
 | `MCPBOX_NO_VERIFY` | Skip SHA-256 verification of the download |
+| `MCPBOX_TRUST_PROJECT` | Read project-local config files (`1`/`true`/`yes`) |
+
+The downloaded binary is verified against the published `.sha256` asset. A
+missing or malformed checksum is an error; `MCPBOX_NO_VERIFY` is the explicit
+escape hatch for mirrors that do not publish one.
 
 `MCPBOX_DOWNLOAD_BASE` and `MCPBOX_REPO` are there for forks, private mirrors
 and air-gapped installs:

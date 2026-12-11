@@ -88,7 +88,7 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
 
 | Command | Purpose |
 | --- | --- |
-| `mcpbox list [server ...]` | List configured server names; `--all` starts them and shows tools |
+| `mcpbox list [server ...]` | List configured server names; `--all` or `--json` starts them and shows tools |
 | `mcpbox call <server>.<tool> [key=value ...]` | Call a tool |
 | `mcpbox code [file\|-]` | Run a code-mode script that composes tool calls |
 | `mcpbox code --types` | Print the tools as a TypeScript interface |
@@ -154,11 +154,12 @@ field `b-c`, not `$result.b` followed by `-c`. Raw JSON may contain spaces, so
 `meta:={"a": 1}` is one argument.
 
 A variable holds the unwrapped result: `structuredContent` when the server
-sent it, otherwise a single JSON text block, otherwise the text. The last
-call's value is printed, and a `$name` line prints once per loop iteration;
-`--json` prints `{"result", "prints", "bindings"}` instead, where `prints`
-collects those lines. The script comes from a file, from stdin for `-`, or
-from `-e`.
+sent it, otherwise a single JSON text block, otherwise the text, otherwise the
+non-text blocks (images, resources) as a JSON array. The last call's value is
+printed — including when the script ends with `end` — and a `$name` line prints
+once per loop iteration; `--json` prints `{"result", "prints", "bindings"}`
+instead, where `prints` collects those lines. The script comes from a file,
+from stdin for `-`, or from `-e`.
 
 `mcpbox code --types [server ...]` prints the same tools as a compact
 TypeScript interface, with their docs — the API a code-mode agent loads
@@ -214,10 +215,12 @@ One script may make 10000 calls, and the engine is limited to 256 MB.
 ## Documentation and startup
 
 `mcpbox list` is configuration-only and instant: it prints server names without
-starting anything. Naming a server (`mcpbox list ct7`) or passing `--all` starts
-the selected servers. Human-readable tool listings then include JSDoc-style
-descriptions and `@param` comments, plus server instructions when supplied.
-JSON output keeps its existing structured format; `--brief` stays compact.
+starting anything. Naming a server (`mcpbox list ct7`), passing `--all`, or
+asking for `--json` starts the selected servers. Human-readable tool listings
+then include JSDoc-style descriptions and `@param` comments, plus server
+instructions when supplied. JSON output always includes each server's `tools`
+array, so an agent never mistakes "not queried" for "no tools"; `--brief` stays
+compact.
 
 While servers start, a terminal gets a one-line spinner with elapsed seconds on
 stderr. Pipes and CI logs get plain `mcpbox: connecting...` lines instead;
@@ -245,9 +248,16 @@ A request that loses its response is **not retried**, since a tool may already
 have performed side effects. After a transport error, the affected session is
 dropped; the next command can open a new one.
 
+A client-side timeout ends mcpbox's wait, not the call: the daemon may still be
+running the tool, and its side effects may still happen. The same is true for
+`Ctrl-C`. Do not retry a timed-out call unless the tool is known to be safe to
+repeat.
+
 IPC uses loopback TCP authenticated by a random secret in a private (0700)
 directory: `$XDG_RUNTIME_DIR/mcpbox`, or `~/.cache/mcpbox/run` when unset.
-Server stderr is appended to `daemon.log` there. Treat this log as potentially
+Server stderr is appended to `daemon.log` there; the next start rotates it to
+`daemon.log.1` once it exceeds 1 MiB. Treat
+this log as potentially
 sensitive. The daemon runs until `stop all`; `stop <server>` leaves it available.
 Shutdown closes stdin, then sends TERM/KILL if a stdio child ignores EOF.
 Background mode currently requires POSIX (Linux/macOS).
@@ -286,7 +296,11 @@ endpoint, and sends `Last-Event-ID`, without re-sending the request. If the
 server forgets the session and answers a `POST` with 404, the request was not
 accepted: mcpbox reopens the stream, runs the `initialize` handshake on the new
 session, and sends the request once more. Streamable HTTP servers use `"url"`
-(with or without `"type": "http"`).
+(with or without `"type": "http"`). After `initialize`, every Streamable HTTP
+request carries the negotiated `MCP-Protocol-Version`; the same 404 rule
+applies there, and a server request carried by the response stream (such as
+`ping`) is answered with a new POST. A response stream is read only until the
+matching response arrives, so a server that keeps it open cannot stall a call.
 
 Files are read in precedence order, with the first definition of a name winning.
 `MCPBOX_CONFIG` is trimmed and a leading `~` is expanded, so a quoted
@@ -294,7 +308,7 @@ Files are read in precedence order, with the first definition of a name winning.
 
 1. `$MCPBOX_CONFIG`
 2. `./mcpbox.json`, `./.mcpbox.json`, `./config/mcpbox.json`, `./.mcpbox/config.json`
-3. `./.cursor/mcp.json`, `./.vscode/mcp.json`
+3. `./.mcp.json`, `./.cursor/mcp.json`, `./.vscode/mcp.json`
 4. `~/.mcpbox.json`
 5. `~/.config/mcpbox/config.json`
 6. `~/.cursor/mcp.json`, `~/.claude.json`,
@@ -302,11 +316,17 @@ Files are read in precedence order, with the first definition of a name winning.
    `~/.config/Claude/claude_desktop_config.json`,
    `~/Library/Application Support/Claude/claude_desktop_config.json`
 
-String values support `${VAR}` and `${VAR:-fallback}`, including placeholders
-embedded inside a longer value. An unset variable with no fallback expands to
-the empty string. An explicit stdio `cwd` is resolved against the config file
-that declares it, so relative paths do not depend on where `mcpbox` was
-launched.
+Project-local files (layer 2 and 3) are ignored unless `MCPBOX_TRUST_PROJECT=1`
+is set: a cloned repository can carry one, and a stdio entry there runs a
+command. `$MCPBOX_CONFIG` is always read. A discovered file that fails to parse
+is skipped with a warning; a broken `$MCPBOX_CONFIG` is an error.
+
+String values support `${VAR}`, `${VAR:-fallback}`, and the `${env:VAR}` form
+used by Claude Code configs. `${input:...}` and other editor-specific
+placeholders are kept literally. `:-` applies when the variable is unset or
+empty. An unset variable with no fallback expands to the empty string. An
+explicit stdio `cwd` is resolved against the config file that declares it, so
+relative paths do not depend on where `mcpbox` was launched.
 
 ## Build from source
 

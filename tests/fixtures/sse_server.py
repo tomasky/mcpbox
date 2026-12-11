@@ -208,8 +208,13 @@ class Handler(BaseHTTPRequestHandler):
             session["initialized"] = True
         if method == "notifications/initialized":
             return
-        if message.get("id") == "srv-1" and "error" in message:
-            record("srv-1")
+        if message.get("id") == "srv-1":
+            # A `ping` from the server must be answered with an empty result;
+            # answering with an error means the client did not implement it.
+            if "result" in message and "error" not in message:
+                record("srv-1")
+            else:
+                record("bad-ping-answer")
             return
         if message.get("id") is not None:
             # `?expire=1` also models a server that refuses work on a session

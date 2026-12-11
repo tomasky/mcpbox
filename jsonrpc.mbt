@@ -81,7 +81,16 @@ pub fn decode_rpc_message(json : Json) -> RpcMessage? raise McpError {
   }
   let raw_id : Json? = obj.get("id")
   let int_id = match raw_id {
-    Some(Number(n, ..)) => Some(n.to_int())
+    Some(Number(n, ..)) => {
+      // A fractional or out-of-range id is not one mcpbox ever sent; accepting
+      // it would let a server answer a different request (1.5 matching id 1).
+      let truncated = n.to_int()
+      if truncated.to_double() == n {
+        Some(truncated)
+      } else {
+        None
+      }
+    }
     _ => None
   }
   let rpc_method = match obj.get("method") {

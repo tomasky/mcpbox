@@ -53,15 +53,6 @@ async fn js_error_text(script : String) -> String {
 }
 
 ///|
-test "js_split_target keeps dotted tool names" {
-  assert_eq(js_split_target("srv.tool"), Some(("srv", "tool")))
-  assert_eq(js_split_target("srv.a.b"), Some(("srv", "a.b")))
-  assert_eq(js_split_target("tool"), None)
-  assert_eq(js_split_target(".tool"), None)
-  assert_eq(js_split_target("srv."), None)
-}
-
-///|
 test "a queued request is read back as id, name and pairs" {
   let request = @json.parse(
     "{\"id\":7,\"name\":\"srv.echo\",\"args\":{\"text\":\"hi\",\"n\":2}}",
@@ -118,7 +109,7 @@ async test "a call target needs a server and a tool" {
     "try { await call('bare', {}); } catch (e) { return e.message; }",
     [],
   )
-  assert_eq(value.stringify(), "\"call expects '<server>.<tool>', not 'bare'\"")
+  assert_eq(value.stringify(), "\"'bare' must be <server>.<tool>\"")
 }
 
 ///|

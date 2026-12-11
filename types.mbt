@@ -1,13 +1,21 @@
 ///|
 /// The mcpbox version, kept in sync with `moon.mod` and `npmjs/package.json`.
 /// It is also what the client reports to servers during `initialize`.
-pub let version : String = "0.3.0"
+pub let version : String = "0.4.0"
 
 ///|
 /// The MCP revision mcpbox advertises first. Servers that predate it answer
-/// with the revision they do support, and mcpbox accepts whatever comes back:
-/// the wire format is unchanged across the revisions in use.
+/// with the revision they do support; mcpbox accepts the revisions it knows
+/// and reports the negotiated one back in later Streamable HTTP requests.
 pub let protocol_version : String = "2025-06-18"
+
+///|
+/// The protocol revisions mcpbox can speak. The JSON-RPC surface it uses is
+/// unchanged across them; the negotiated value is what goes into
+/// `MCP-Protocol-Version` after `initialize`.
+let supported_protocol_versions : Array[String] = [
+  "2024-11-05", "2025-03-26", protocol_version,
+]
 
 ///|
 /// How mcpbox reaches a stdio server: a child process that speaks

@@ -187,3 +187,31 @@ test "build_arguments rejects a token with no separator" {
   }
   assert_true(failed)
 }
+
+///|
+test "sanitize_for_terminal keeps text and drops escape sequences" {
+  // ESC is removed, so an ANSI sequence becomes inert literal text; tabs and
+  // newlines survive because real output needs them.
+  assert_eq(
+    @mcpbox.sanitize_for_terminal("a\u{1B}[31mred\u{1B}[0m\tb\nc"),
+    "a[31mred[0m\tb\nc",
+  )
+}
+
+///|
+test "transport_target hides credential-looking stdio arguments" {
+  let server : @mcpbox.Server = {
+    name: "s",
+    kind: @mcpbox.ServerKind::Stdio({
+      command: "run",
+      args: ["--token", "abc", "--api-key=xyz", "--port", "1"],
+      env: Map([]),
+      cwd: "",
+    }),
+    note: "",
+  }
+  assert_eq(
+    @mcpbox.transport_target(server),
+    "run --token <redacted> --api-key=<redacted> --port 1",
+  )
+}

@@ -131,7 +131,7 @@ if [ "$verify" = 1 ]; then
       say "mcpbox: warning: no sha256sum/shasum available, skipping verification"
     fi
   else
-    say "mcpbox: warning: no checksum published for $asset, skipping verification"
+    err "no checksum published for $asset; re-run with --no-verify to download without verification"
   fi
 fi
 

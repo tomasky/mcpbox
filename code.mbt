@@ -100,6 +100,11 @@ fn scan_code_path(
       let mut index = 0
       let mut digits = 0
       while i < chars.length() && chars[i] >= '0' && chars[i] <= '9' {
+        // Nine digits still fit in the Int32 `Index` carries; the tenth is
+        // rejected before it can wrap into a negative index.
+        if digits >= 9 {
+          raise fail("'" + text + "' has an index that is too large")
+        }
         index = index * 10 + (chars[i].to_int() - '0'.to_int())
         digits += 1
         i += 1
@@ -108,11 +113,6 @@ fn scan_code_path(
         raise fail("'" + text + "' has a malformed [index]")
       }
       i += 1
-      // A ten-digit index no longer fits in the Int32 `Index` carries, and a
-      // wrapped negative would index the array out of bounds.
-      if digits > 9 {
-        raise fail("'" + text + "' has an index that is too large")
-      }
       paths.push(Index(index))
     } else {
       // Not part of the reference: a caller embedding `$ref` in a longer
@@ -308,6 +308,46 @@ fn code_target(text : String) -> (String, String) raise McpError {
 }
 
 ///|
+/// Split `server.tool`, preferring the longest prefix that names a server the
+/// script can address. A server whose name contains dots therefore stays
+/// reachable, while a target whose server is unknown keeps the first-dot split
+/// so the caller can report the name the user actually wrote.
+fn resolve_code_target(
+  target : String,
+  known : Array[String],
+) -> (String, String) raise McpError {
+  let chars = target.to_array()
+  let mut best : (String, String)? = None
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '.' {
+      let server_name = target[0:i].to_owned()
+      let tool_name = target[i + 1:].to_owned()
+      if server_name.length() > 0 &&
+        tool_name.length() > 0 &&
+        known.contains(server_name) {
+        best = Some((server_name, tool_name))
+      }
+    }
+    i += 1
+  }
+  match best {
+    Some(pair) => pair
+    None => code_target(target)
+  }
+}
+
+///|
+/// The server names a script can address, taken from the open sessions.
+fn known_server_names(sessions : Map[String, Session]) -> Array[String] {
+  let names : Array[String] = []
+  for name in sessions.keys() {
+    names.push(name)
+  }
+  names
+}
+
+///|
 /// Split a script line on unquoted whitespace. Unlike `--stdio` splitting, a
 /// quote is kept in the token so a JSON argument such as `meta:={"k":"a b"}`
 /// survives; `strip_code_quotes` removes the outer quotes of a plain value.
@@ -331,6 +371,14 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
     let c = chars[i]
     if in_quote {
       current.write_char(c)
+      if c == '\\' && i + 1 < chars.length() {
+        // An escaped quote belongs to the value and must not close it. Both
+        // characters are kept so a JSON value still parses later, and brackets
+        // after the escape cannot skew the depth count.
+        current.write_char(chars[i + 1])
+        i += 2
+        continue
+      }
       if c == quote_char {
         in_quote = false
       }
@@ -498,16 +546,18 @@ fn check_code_blocks(steps : Array[CodeStep]) -> Unit raise McpError {
 
 ///|
 /// The value a call contributes to the script: structured content first, then
-/// a single JSON text block, then the joined text.
+/// a single JSON text block, then the joined text, then the non-text blocks
+/// (images, resources, resource links) as JSON so they are not lost.
 fn code_result_value(result : CallResult) -> Json {
   match result.structured {
     Some(value) => value
     None => {
       let texts : Array[String] = []
+      let blocks : Array[Json] = []
       for block in result.content {
         match block {
           Text(text) => texts.push(text)
-          _ => ()
+          _ => blocks.push(content_to_json(block))
         }
       }
       if texts.length() == 1 {
@@ -516,6 +566,8 @@ fn code_result_value(result : CallResult) -> Json {
         }
       } else if texts.length() > 1 {
         Json::string(texts.join("\n"))
+      } else if blocks.length() > 0 {
+        Json::array(blocks)
       } else {
         Json::null()
       }
@@ -533,6 +585,16 @@ fn render_code_value(value : Json) -> String {
 }
 
 ///|
+/// The configured server names, in configuration order.
+fn server_name_list(servers : Array[Server]) -> Array[String] {
+  let names : Array[String] = []
+  for server in servers {
+    names.push(server.name)
+  }
+  names
+}
+
+///|
 /// The servers a script touches, in first-use order. Every target is checked
 /// against the configured set before anything is started.
 fn code_servers(
@@ -540,10 +602,19 @@ fn code_servers(
   servers : Array[Server],
 ) -> Array[Server] raise McpError {
   let used : Array[Server] = []
+  let names = server_name_list(servers)
   for step in steps {
     match step.kind {
-      Call(_, server_name, _, _) =>
-        match find_server(servers, server_name) {
+      Call(_, server_name, tool_name, _) => {
+        // The parser splits at the first dot; resolve the joined target again
+        // so a server whose name contains dots reaches the right entry.
+        let (resolved, _) = resolve_code_target(
+          server_name + "." + tool_name,
+          names,
+        ) catch {
+          error => raise fail("line \{step.line}: \{error_text(error)}")
+        }
+        match find_server(servers, resolved) {
           Some(server) => {
             let mut seen = false
             for existing in used {
@@ -563,6 +634,7 @@ fn code_servers(
               available_names(servers),
             )
         }
+      }
       Show(_) | For(_, _) | End => ()
     }
   }
@@ -622,7 +694,7 @@ async fn run_code_steps(
   tools_cache : Map[String, Array[Tool]],
   vars : Map[String, Json],
   opts : Options,
-  last_result : Array[Json],
+  last_result : Array[Json?],
   prints : Array[Json],
 ) -> Unit raise Error {
   run_code_range(
@@ -650,7 +722,7 @@ async fn run_code_range(
   tools_cache : Map[String, Array[Tool]],
   vars : Map[String, Json],
   opts : Options,
-  last_result : Array[Json],
+  last_result : Array[Json?],
   prints : Array[Json],
 ) -> Unit raise Error {
   let mut i = start
@@ -706,11 +778,17 @@ async fn run_code_range(
         }
       }
       Call(binding, server_name, tool_name, pairs) => {
+        let (resolved_server, resolved_tool) = resolve_code_target(
+          server_name + "." + tool_name,
+          known_server_names(sessions),
+        ) catch {
+          error => raise fail("line \{step.line}: \{error_text(error)}")
+        }
         let resolved = resolve_code_pairs(vars, pairs) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
         let (session, tool) = code_find_tool(
-          server_name, tool_name, sessions, tools_cache, opts,
+          resolved_server, resolved_tool, sessions, tools_cache, opts,
         ) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
@@ -718,7 +796,7 @@ async fn run_code_range(
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
         let value = code_call_tool(
-          session, server_name, tool_name, arguments, opts,
+          session, resolved_server, resolved_tool, arguments, opts,
         ) catch {
           error => raise fail("line \{step.line}: \{error_text(error)}")
         }
@@ -726,7 +804,7 @@ async fn run_code_range(
           Some(name) => vars[name] = value
           None => ()
         }
-        last_result[0] = value
+        last_result[0] = Some(value)
       }
     }
     i += 1
@@ -838,6 +916,22 @@ fn code_ts_type(schema : Json) -> String {
 }
 
 ///|
+/// A property name as a TypeScript type-literal key. Always quoted: schema
+/// property names are arbitrary strings and need not be identifiers.
+fn code_ts_property_name(name : String) -> String {
+  let out = StringBuilder()
+  out.write_char('"')
+  for c in name.to_array() {
+    if c == '"' || c == '\\' {
+      out.write_char('\\')
+    }
+    out.write_char(c)
+  }
+  out.write_char('"')
+  out.to_string()
+}
+
+///|
 /// A tool's arguments as a TypeScript object type, with optional properties
 /// marked `?`. Sorted for stable output.
 fn code_ts_params(schema : Json) -> String {
@@ -852,7 +946,12 @@ fn code_ts_params(schema : Json) -> String {
   for name in names {
     let optional = !required.contains(name)
     let type_name = code_ts_type(properties.get(name).unwrap_or(Json::null()))
-    parts.push(name + (if optional { "?" } else { "" }) + ": " + type_name)
+    parts.push(
+      code_ts_property_name(name) +
+      (if optional { "?" } else { "" }) +
+      ": " +
+      type_name,
+    )
   }
   "{ " + parts.join("; ") + " }"
 }
@@ -879,6 +978,10 @@ fn render_code_api(reports : Array[ServerReport]) -> String {
     " — await call(\"server.tool\", {...})\n",
   )
   out.write_string("// One-shot:  mcpbox call <server>.<tool> key=value ...\n")
+  out.write_string("\n")
+  out.write_string(
+    "type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n",
+  )
   out.write_string("\n")
   out.write_string("interface McpboxCodeApi {\n")
   let servers : Array[ServerReport] = []
@@ -962,9 +1065,22 @@ async fn read_code_script(path : String) -> String raise Error {
       error => raise fail("cannot read '" + path + "': " + error_text(error))
     }
   }
-  data.text() catch {
+  let text = data.text() catch {
     error =>
       raise fail("'" + path + "' is not valid UTF-8: " + error_text(error))
+  }
+  strip_bom(text)
+}
+
+///|
+/// Drop a UTF-8 BOM from the start of a script. Editors on some platforms add
+/// one, and it is not part of the source: without this the first line would
+/// start with an invisible character.
+fn strip_bom(text : String) -> String {
+  if text.has_prefix("\u{FEFF}") {
+    text.exact_view(start=1).to_owned()
+  } else {
+    text
   }
 }
 
@@ -1011,7 +1127,7 @@ async fn cmd_code(args : Array[String]) -> Unit raise Error {
   let sessions : Map[String, Session] = Map([])
   let tools_cache : Map[String, Array[Tool]] = Map([])
   let vars : Map[String, Json] = Map([])
-  let last_result : Array[Json] = [Json::null()]
+  let last_result : Array[Json?] = [None]
   let prints : Array[Json] = []
   startup_progress(opts, "running a code-mode script…")
   with_code_sessions(used, 0, opts.timeout_ms, sessions, sessions => {
@@ -1020,16 +1136,27 @@ async fn cmd_code(args : Array[String]) -> Unit raise Error {
     )
   })
   if opts.json {
+    let result = match last_result[0] {
+      Some(value) => value
+      None => Json::null()
+    }
     let fields : Map[String, Json] = {
-      "result": last_result[0],
+      "result": result,
       "prints": Json::array(prints),
       "bindings": Json::object(vars),
     }
     print_line(Json::object(fields).stringify(indent=2))
   } else {
+    // A script that ends with `end` still finished with a call whose result
+    // the user wants to see. A trailing `$name` already printed its own value,
+    // so the call result is not repeated.
     match steps[steps.length() - 1].kind {
-      Call(_, _, _, _) => print_line(render_code_value(last_result[0]))
-      Show(_) | For(_, _) | End => ()
+      Show(_) => ()
+      Call(_, _, _, _) | For(_, _) | End =>
+        match last_result[0] {
+          Some(value) => print_line(render_code_value(value))
+          None => ()
+        }
     }
   }
 }
@@ -1082,7 +1209,10 @@ fn code_help_text() -> String {
   )
   out.write_string("  {\"result\", \"prints\", \"bindings\"} instead.\n")
   out.write_string(
-    "  Unwrapping: structuredContent, else one JSON text block, else text.\n",
+    "  Unwrapping: structuredContent, else one JSON text block, else text,\n",
+  )
+  out.write_string(
+    "  else the non-text blocks (images, resources) as a JSON array.\n",
   )
   out.write_string("\n")
   out.write_string("JavaScript mode (--js):\n")

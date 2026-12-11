@@ -26,12 +26,33 @@ priv struct DaemonEntry {
 let stderr_lock : @async.Mutex = @async.Mutex::Mutex()
 
 ///|
+/// Rotate `daemon.log` to `daemon.log.1` when the service is next started and
+/// the file has grown past this size, so restarting a service that has been
+/// noisy for a long time does not keep appending to an unbounded log.
+const DAEMON_LOG_MAX_BYTES : Int64 = 1048576L
+
+///|
 /// Write to standard error without ever taking the process down.
 ///
 /// The write itself stays inline rather than being handed to a spawned task:
 /// a scheduled write can lose the race with process exit, which silently
 /// dropped the "connecting to ..." progress line.
 async fn write_stderr(text : String) -> Unit {
+  stderr_lock.acquire()
+  defer stderr_lock.release()
+  // Server names and errors reach this path; a terminal must not interpret
+  // escapes that came from a config or a server.
+  let safe = if mcpbox_is_tty(2) { sanitize_for_terminal(text) } else { text }
+  @stdio.stderr.write(safe) catch {
+    _ => ()
+  }
+}
+
+///|
+/// Write already-controlled text (the spinner's own escape sequences) without
+/// stripping control characters. Callers must sanitize any untrusted part
+/// before building the string.
+async fn write_stderr_raw(text : String) -> Unit {
   stderr_lock.acquire()
   defer stderr_lock.release()
   @stdio.stderr.write(text) catch {
@@ -69,7 +90,7 @@ fn progress_line(label : String, frame : Int32, elapsed_ms : Int32) -> String {
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
   ]
   "\r\u{001b}[2Kmcpbox: " +
-  label +
+  sanitize_for_terminal(label) +
   " " +
   frames[frame % frames.length()] +
   " " +
@@ -85,7 +106,7 @@ async fn spinner_loop(label : String) -> Unit {
   let mut frame = 0
   let mut elapsed_ms = 300
   while true {
-    write_stderr(progress_line(label, frame, elapsed_ms))
+    write_stderr_raw(progress_line(label, frame, elapsed_ms))
     @async.sleep(100)
     frame += 1
     elapsed_ms += 100
@@ -94,7 +115,7 @@ async fn spinner_loop(label : String) -> Unit {
 
 ///|
 async fn clear_progress_line() -> Unit {
-  write_stderr("\r\u{001b}[2K")
+  write_stderr_raw("\r\u{001b}[2K")
 }
 
 ///|
@@ -221,9 +242,29 @@ async fn daemon_for_command(opts : Options) -> DaemonLocator? raise Error {
     raise fail("cannot find the mcpbox executable")
   }
   let executable = @fs.realpath(argv[0]) catch { _ => argv[0] }
+  let log_path = directory + "/daemon.log"
+  // Keep one rotated generation: a service that lives for weeks must not grow
+  // its log until the disk is full. A file left by an earlier version may also
+  // have wider permissions, so the mode is enforced before appending.
+  let log_exists = @fs.exists(log_path) catch { _ => false }
+  let log_size = if log_exists {
+    @fs.file_size(log_path) catch {
+      _ => 0L
+    }
+  } else {
+    0L
+  }
+  if log_size > DAEMON_LOG_MAX_BYTES {
+    @fs.rename(log_path, log_path + ".1", replace=true) catch {
+      _ => ()
+    }
+  }
+  @fs.chmod(log_path, 0o600) catch {
+    _ => ()
+  }
   let input = @process.redirect_from_file("/dev/null")
   let output = @process.redirect_to_file(
-    directory + "/daemon.log",
+    log_path,
     append=true,
     permission=0o600,
   )
@@ -330,7 +371,11 @@ fn daemon_work(operation : String, server : Server, opts : Options) -> Json {
     "op": Json::string(operation),
     "name": Json::string(server.name),
     "scope": Json::string(
-      cwd + "\n" + @env.get_env_var("MCPBOX_CONFIG").unwrap_or(""),
+      cwd +
+      "\n" +
+      @env.get_env_var("MCPBOX_CONFIG").unwrap_or("") +
+      "\n" +
+      @env.get_env_var("MCPBOX_TRUST_PROJECT").unwrap_or(""),
     ),
     "transport": Json::string(transport_label(server)),
     "spec": spec,
@@ -531,6 +576,23 @@ async fn daemon_execute(
 }
 
 ///|
+/// Compare two secrets without an early exit, so the time taken does not
+/// reveal how much of a guessed token was correct. Lengths differ only for a
+/// malformed request, which is rejected anyway.
+fn secret_matches(expected : String, supplied : String) -> Bool {
+  if expected.length() != supplied.length() {
+    return false
+  }
+  let a = expected.to_array()
+  let b = supplied.to_array()
+  let mut difference = 0
+  for i in 0..<a.length() {
+    difference = difference | (a[i].to_int() ^ b[i].to_int())
+  }
+  difference == 0
+}
+
+///|
 async fn daemon_main() -> Unit raise Error {
   let directory = daemon_directory()
   if !mcpbox_private_directory(native_path(directory)) {
@@ -549,8 +611,11 @@ async fn daemon_main() -> Unit raise Error {
     raise fail("cannot generate daemon authentication token")
   }
   let secret = StringBuilder()
-  for i in 0..<bytes.length() {
-    secret.write_string(bytes[i].to_int().to_string() + "-")
+  let hex = "0123456789abcdef".to_array()
+  for byte in bytes {
+    let value = byte.to_int()
+    secret.write_char(hex[value >> 4])
+    secret.write_char(hex[value & 0xF])
   }
   let token = secret.to_string()
   let listener = @socket.TcpServer::TcpServer(
@@ -582,7 +647,7 @@ async fn daemon_main() -> Unit raise Error {
           None => () // A connect-only liveness probe.
           Some(text) => {
             let request = @json.parse(text)
-            if daemon_string(request, "token") != token {
+            if !secret_matches(token, daemon_string(request, "token")) {
               raise fail("invalid background service token")
             }
             let response = try {

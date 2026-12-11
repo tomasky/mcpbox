@@ -50,6 +50,9 @@ let js_prelude : String =
   #|  if (args !== undefined && args !== null && typeof args !== "object") {
   #|    throw new TypeError("call arguments must be an object, not " + typeof args);
   #|  }
+  #|  if (Array.isArray(args)) {
+  #|    throw new TypeError("call arguments must be an object, not an array");
+  #|  }
   #|  var arguments_ = args === undefined || args === null ? {} : args;
   #|  return new Promise(function (resolve, reject) {
   #|    var id = ++__id;
@@ -179,26 +182,6 @@ fn js_request_pairs(request : Json) -> Array[(String, Json)] {
 }
 
 ///|
-/// Split `server.tool` into its two halves at the first dot. Tool names
-/// routinely contain dots, server names do not.
-fn js_split_target(target : String) -> (String, String)? {
-  let chars = target.to_array()
-  let mut i = 0
-  while i < chars.length() {
-    if chars[i] == '.' {
-      let server = target[0:i].to_owned()
-      let tool = target[i + 1:].to_owned()
-      if server.length() > 0 && tool.length() > 0 {
-        return Some((server, tool))
-      }
-      return None
-    }
-    i += 1
-  }
-  None
-}
-
-///|
 /// Write `payload` into the heap as `__in` and settle the waiting promise.
 fn js_deliver(
   context : @quickjs.Context,
@@ -251,9 +234,12 @@ async fn js_call_outcome(
   unavailable : Map[String, String],
   opts : Options,
 ) -> Result[Json, String] {
-  let (server_name, tool_name) = match js_split_target(name) {
-    None => return Err("call expects '<server>.<tool>', not '" + name + "'")
-    Some(target) => target
+  let known = known_server_names(sessions)
+  for server_name in unavailable.keys() {
+    known.push(server_name)
+  }
+  let (server_name, tool_name) = resolve_code_target(name, known) catch {
+    error => return Err(error_text(error))
   }
   match unavailable.get(server_name) {
     Some(reason) =>
@@ -430,7 +416,7 @@ async fn run_js_script(
   let runtime = @quickjs.Runtime::new()
   runtime.set_memory_limit(268435456UL)
   runtime.set_max_stack_size(1048576UL)
-  let context = @quickjs.Context::new(runtime)
+  let context = runtime.new_context()
   // Ctrl-C has to reach the engine, or a script in a loop runs forever.
   mcpbox_js_watch(runtime)
   let outcome = js_loop(

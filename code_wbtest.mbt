@@ -298,3 +298,25 @@ test "code loops parse, nest and must be closed" {
   let bad = code_error_text("for a\n")
   assert_true(bad.contains("write a loop as"))
 }
+
+///|
+test "resolve_code_target prefers the longest known server prefix" {
+  // Tool names routinely contain dots, so the first dot is the default.
+  assert_eq(resolve_code_target("srv.a.b", []), ("srv", "a.b"))
+  // A configured server name that contains dots wins over the first dot.
+  assert_eq(resolve_code_target("a.b.c", ["a"]), ("a", "b.c"))
+  assert_eq(resolve_code_target("a.b.c", ["a", "a.b"]), ("a.b", "c"))
+  // The longest matching prefix wins even when shorter ones also match.
+  assert_eq(
+    resolve_code_target("a.b.c.d", ["a", "a.b", "a.b.c"]),
+    ("a.b.c", "d"),
+  )
+}
+
+///|
+test "resolve_code_target rejects a target without a usable split" {
+  assert_eq(
+    code_error_text("x = srv\n"),
+    "line 1: 'srv' must be <server>.<tool>",
+  )
+}

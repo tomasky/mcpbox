@@ -44,6 +44,9 @@ priv struct HttpLink {
   url : String
   headers : Map[String, String]
   mut session_id : String?
+  // The version negotiated during `initialize`; empty until then. Streamable
+  // HTTP requires it on every request after the handshake.
+  mut protocol_version : String
 }
 
 ///|
@@ -63,6 +66,21 @@ priv struct SseLink {
 /// How many times one pending request may reconnect after the event stream
 /// drops before giving up. The request itself is never re-sent.
 const SSE_MAX_RECONNECTS : Int32 = 3
+
+///|
+/// An HTTP status the caller may want to handle itself. A 404 on a Streamable
+/// HTTP request with a session id means the session is gone and the spec
+/// requires a fresh `initialize`; every other status becomes a normal error.
+priv suberror HttpStatus {
+  HttpStatus(Int32, String)
+}
+
+///|
+/// A failure whose message is already written for the user. `http_send_once`
+/// passes it through instead of rewriting it as a connection error.
+priv suberror HttpBodyError {
+  HttpBodyError(String)
+}
 
 ///|
 /// The server's name, for messages.
@@ -175,7 +193,12 @@ async fn with_http_session(
   timeout_ms : Int32,
   f : async (Session) -> Unit raise Error,
 ) -> Unit raise Error {
-  let link = { url: spec.url, headers: spec.headers, session_id: None, }
+  let link = {
+    url: spec.url,
+    headers: spec.headers,
+    session_id: None,
+    protocol_version: "",
+  }
   let session = Session::connect(name, Link::Http(link))
   // A failed callback must still send the session-termination DELETE: there
   // is no task group here to reap the remote session the way it reaps a stdio
@@ -272,7 +295,12 @@ pub async fn open_live_session(
       { session, pid: None, closed: false, }
     }
     Http(spec) => {
-      let link = { url: spec.url, headers: spec.headers, session_id: None, }
+      let link = {
+        url: spec.url,
+        headers: spec.headers,
+        session_id: None,
+        protocol_version: "",
+      }
       let session = Session::connect(server.name, Link::Http(link))
       let outcome : Result[Unit, Error] = try {
         session.initialize(timeout_ms)
@@ -391,6 +419,17 @@ async fn reap_live_child(pid : Int32) -> Unit {
 }
 
 ///|
+/// Whether mcpbox implements the revision a server negotiated.
+fn supports_protocol_version(candidate : String) -> Bool {
+  for known in supported_protocol_versions {
+    if known == candidate {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Run the MCP `initialize` handshake and the `initialized` notification.
 async fn Session::initialize(
   self : Session,
@@ -406,6 +445,25 @@ async fn Session::initialize(
   })
   let result = self.request("initialize", Some(params), timeout_ms)
   self.info = parse_server_info(result)
+  // The lifecycle spec says the client SHOULD disconnect when the server
+  // answers with a revision the client does not implement. mcpbox speaks the
+  // revisions in `supported_protocol_versions`, so anything else is reported
+  // instead of being silently accepted.
+  let negotiated = self.info.protocol_version.trim().to_owned()
+  if negotiated.length() > 0 && !supports_protocol_version(negotiated) {
+    raise fail(
+      "'\{self.name}' negotiated unsupported protocol version '\{negotiated}' (mcpbox supports \{supported_protocol_versions.join(", ")})",
+    )
+  }
+  match self.link {
+    Http(link) =>
+      link.protocol_version = if negotiated.length() > 0 {
+        negotiated
+      } else {
+        protocol_version
+      }
+    Stdio(_) | Sse(_) => ()
+  }
   self.notify("notifications/initialized", None, timeout_ms)
 }
 
@@ -448,6 +506,18 @@ fn parse_server_info(result : Json) -> ServerInfo {
 }
 
 ///|
+/// The reply to a request the server sent us. `ping` must be answered with an
+/// empty result; anything else is outside what a CLI client implements and is
+/// refused explicitly instead of being ignored.
+fn server_request_response(id : Json, method_name : String) -> Json {
+  if method_name == "ping" {
+    rpc_result_response(id, Json::object(Map([])))
+  } else {
+    rpc_error_response(id, -32601, "mcpbox does not implement '\{method_name}'")
+  }
+}
+
+///|
 /// Send a request and wait for its response, answering server requests and
 /// skipping notifications along the way.
 async fn Session::request(
@@ -475,11 +545,7 @@ async fn Session::request(
           ServerRequest(server_id, method_name, _) =>
             write_line(
               link,
-              rpc_error_response(
-                server_id,
-                -32601,
-                "mcpbox does not implement '\{method_name}'",
-              ),
+              server_request_response(server_id, method_name),
               self.name,
               timeout_ms,
             )
@@ -488,7 +554,33 @@ async fn Session::request(
       }
       outcome.unwrap()
     }
-    Http(link) => http_request(link, message, id, self.name, timeout_ms)
+    Http(link) => {
+      let result = http_request(link, message, id, self.name, timeout_ms) catch {
+        HttpStatus(code, body) =>
+          if code == 404 && link.session_id is Some(_) {
+            // The server forgot this session. The spec requires a new
+            // `initialize` without a session id, then the request once more.
+            // A second failure is reported instead of retried, so a server
+            // that keeps answering 404 cannot loop this.
+            link.session_id = None
+            link.protocol_version = ""
+            if rpc_method != "initialize" {
+              self.initialize(timeout_ms)
+            }
+            http_request(link, message, id, self.name, timeout_ms) catch {
+              HttpStatus(retry_code, retry_body) =>
+                raise fail(
+                  "'\{self.name}' returned HTTP \{retry_code}: \{retry_body}",
+                )
+              e => raise e
+            }
+          } else {
+            raise fail("'\{self.name}' returned HTTP \{code}: \{body}")
+          }
+        e => raise e
+      }
+      result
+    }
     Sse(link) => {
       let (code, body) = sse_post_once(link, message, self.name, timeout_ms)
       if code == 404 {
@@ -541,6 +633,7 @@ async fn Session::notify(
         message.stringify(),
         self.name,
         timeout_ms,
+        None,
       )
       // A server that rejects `notifications/initialized` will refuse every
       // later request; reporting the status here says why.
@@ -552,6 +645,11 @@ async fn Session::notify(
     }
   }
 }
+
+///|
+/// How many `tools/list` pages mcpbox follows before giving up on a server
+/// that keeps inventing new cursors.
+const MAX_TOOL_PAGES : Int32 = 1000
 
 ///|
 /// The cursor of a `tools/list` page, when the server paginates.
@@ -575,7 +673,14 @@ pub async fn Session::list_tools(
   let out : Array[Tool] = []
   let seen : Map[String, Unit] = Map([])
   let mut cursor : String? = None
+  let mut pages : Int32 = 0
   while true {
+    if pages >= MAX_TOOL_PAGES {
+      raise fail(
+        "'\{self.name}' returned more than \{MAX_TOOL_PAGES} pages of tools",
+      )
+    }
+    pages += 1
     let params = match cursor {
       None => Json::object(Map([]))
       Some(cursor) => Json::object({ "cursor": Json::string(cursor) })
@@ -629,7 +734,15 @@ async fn Session::close(self : Session) -> Unit {
         Some(_) =>
           ignore(
             @async.with_timeout_opt(5000, () => {
-              http_exchange(link, @http.Delete, link.url, "", self.name, 5000)
+              http_exchange(
+                link,
+                @http.Delete,
+                link.url,
+                "",
+                self.name,
+                5000,
+                None,
+              )
             }),
           ) catch {
             _ => ()
@@ -829,9 +942,12 @@ async fn http_request(
     message.stringify(),
     name,
     timeout_ms,
+    Some(id),
   )
   if code >= 400 {
-    raise fail("'\{name}' returned HTTP \{code}: \{body}")
+    // `Session::request` handles a 404 with a session id by re-initializing;
+    // every other status becomes a normal error there.
+    raise HttpStatus(code, body)
   }
   if code >= 300 {
     // Redirects that can be followed were followed inside `http_exchange`, so
@@ -873,6 +989,7 @@ async fn http_exchange(
   body : String,
   name : String,
   timeout_ms : Int32,
+  expect_id : Int32?,
 ) -> (Int32, String) raise Error {
   let mut current_method = request_method
   let mut current_url = url
@@ -880,7 +997,7 @@ async fn http_exchange(
   let mut redirects = 0
   while true {
     let (response, text) = http_send_once(
-      link, current_method, current_url, current_body, name, timeout_ms,
+      link, current_method, current_url, current_body, name, timeout_ms, expect_id,
     )
     if !is_redirect(response.code) {
       return (response.code, text)
@@ -941,7 +1058,9 @@ fn redirect_method(
 ///|
 /// Send one HTTP request and return the response and body text. Redirect
 /// responses are returned to the caller so it can decide whether to follow
-/// them.
+/// them. When `expect_id` is set and the server answers with an event stream,
+/// reading stops as soon as the response to that id arrives instead of waiting
+/// for the server to close a stream it may keep open.
 async fn http_send_once(
   link : HttpLink,
   request_method : @http.RequestMethod,
@@ -949,6 +1068,7 @@ async fn http_send_once(
   body : String,
   name : String,
   timeout_ms : Int32,
+  expect_id : Int32?,
 ) -> (@http.Response, String) raise Error {
   let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   headers[@http.CaseInsensitiveString("accept")] = "application/json, text/event-stream"
@@ -986,6 +1106,12 @@ async fn http_send_once(
       headers[@http.CaseInsensitiveString("mcp-session-id")] = session_id
     None => ()
   }
+  // Streamable HTTP requires every request after `initialize` to carry the
+  // negotiated revision. The field stays empty until the handshake records it,
+  // so the initial request is sent without the header.
+  if link.protocol_version.length() > 0 {
+    headers[@http.CaseInsensitiveString("mcp-protocol-version")] = link.protocol_version
+  }
   // The convenience `@http.post` treats its headers as *client* headers, where
   // `Content-Length` is forbidden, so it always frames the body with
   // `Transfer-Encoding: chunked` — which some minimal servers and proxies
@@ -993,7 +1119,7 @@ async fn http_send_once(
   // per-request headers, where the library honours it and sends a fixed-length
   // body every server understands.
   let (origin, path) = split_url(url)
-  let (response, data) = @async.with_timeout(
+  let (response, text) = @async.with_timeout(
     timeout_ms,
     () => {
       let client = @http.Client::Client(origin)
@@ -1008,20 +1134,146 @@ async fn http_send_once(
         ..request(request_method, path, extra_headers=headers)
         .end_request()
       }
-      (response, client.read_all())
+      let is_event_stream = match
+        response.headers.get(@http.CaseInsensitiveString("content-type")) {
+        Some(content_type) =>
+          content_type.to_lower().contains("text/event-stream")
+        None => false
+      }
+      let text = if is_event_stream && expect_id is Some(_) {
+        read_event_stream(client, link, expect_id, name, timeout_ms)
+      } else {
+        let data = client.read_all()
+        data.text() catch {
+          e =>
+            raise HttpBodyError(
+              "cannot read the response from '\{name}': \{error_text(e)}",
+            )
+        }
+      }
+      (response, text)
     },
     error=fail("timed out after \{timeout_ms}ms calling '\{name}'"),
   ) catch {
+    HttpBodyError(message) => raise fail(message)
     e => raise fail("cannot reach '\{name}': \{error_text(e)}")
   }
   match response.headers.get(@http.CaseInsensitiveString("mcp-session-id")) {
     Some(session_id) => link.session_id = Some(session_id)
     None => ()
   }
-  let text = data.text() catch {
-    e => raise fail("cannot read the response from '\{name}': \{error_text(e)}")
-  }
   (response, text)
+}
+
+///|
+/// Read a `text/event-stream` response body line by line. Reading stops as
+/// soon as the response to `expect_id` has been seen, so a server that keeps
+/// the stream open cannot stall the call; the caller closes the connection.
+/// Server requests carried by the stream (notably `ping`) are answered as they
+/// arrive, and the raw event lines are returned for the caller to parse.
+async fn read_event_stream(
+  client : @http.Client,
+  link : HttpLink,
+  expect_id : Int32?,
+  name : String,
+  timeout_ms : Int32,
+) -> String raise Error {
+  let raw = StringBuilder()
+  let data_lines = StringBuilder()
+  let mut has_data = false
+  while true {
+    // `read_until` reports I/O failures and EOF as `None`, so there is
+    // nothing to catch here.
+    let line = client.read_until("\n")
+    match line {
+      None => break
+      Some(line) => {
+        raw.write_string(line)
+        raw.write_string("\n")
+        let trimmed = line.trim()
+        if trimmed.length() == 0 {
+          if has_data {
+            let payload = data_lines.to_string()
+            data_lines.reset()
+            has_data = false
+            // An empty `data:` event is a keep-alive, not a message.
+            if payload.length() > 0 {
+              let json = @json.parse(payload) catch {
+                e =>
+                  raise HttpBodyError(
+                    "'\{name}' sent invalid JSON: \{e.to_string()}",
+                  )
+              }
+              answer_http_server_requests(link, json, name, timeout_ms)
+              match expect_id {
+                Some(id) =>
+                  if find_response(json, id) is Some(_) {
+                    return raw.to_string()
+                  }
+                None => ()
+              }
+            }
+          }
+          continue
+        }
+        if trimmed.has_prefix("data:") {
+          if has_data {
+            data_lines.write_string("\n")
+          }
+          data_lines.write_string(trimmed[5:].trim().to_owned())
+          has_data = true
+        }
+      }
+    }
+  }
+  raw.to_string()
+}
+
+///|
+/// Answer server-initiated requests carried by a Streamable HTTP response
+/// stream. The reply goes back as a new POST, as the transport requires.
+/// Batches are walked element by element.
+async fn answer_http_server_requests(
+  link : HttpLink,
+  json : Json,
+  name : String,
+  timeout_ms : Int32,
+) -> Unit raise Error {
+  match json {
+    Array(items) =>
+      for item in items {
+        answer_http_server_request(link, item, name, timeout_ms)
+      }
+    _ => answer_http_server_request(link, json, name, timeout_ms)
+  }
+}
+
+///|
+async fn answer_http_server_request(
+  link : HttpLink,
+  json : Json,
+  name : String,
+  timeout_ms : Int32,
+) -> Unit raise Error {
+  match decode_rpc_message(json) {
+    Some(ServerRequest(server_id, method_name, _)) => {
+      let (code, body) = http_exchange(
+        link,
+        @http.Post,
+        link.url,
+        server_request_response(server_id, method_name).stringify(),
+        name,
+        timeout_ms,
+        None,
+      )
+      if code >= 300 {
+        raise HttpBodyError(
+          "'\{name}' rejected a response with HTTP \{code}: \{body}",
+        )
+      }
+    }
+    _ => ()
+  }
 }
 
 ///|
@@ -1492,6 +1744,7 @@ async fn sse_post_once(
     url: link.endpoint,
     headers: link.headers,
     session_id: None,
+    protocol_version: "",
   }
   http_exchange(
     post,
@@ -1500,6 +1753,7 @@ async fn sse_post_once(
     message.stringify(),
     name,
     timeout_ms,
+    None,
   )
 }
 
@@ -1596,11 +1850,7 @@ async fn answer_sse_server_request(
     Some(ServerRequest(server_id, method_name, _)) =>
       sse_post(
         link,
-        rpc_error_response(
-          server_id,
-          -32601,
-          "mcpbox does not implement '\{method_name}'",
-        ),
+        server_request_response(server_id, method_name),
         name,
         timeout_ms,
       )
