@@ -25,14 +25,14 @@ extern "C" fn mcpbox_signal_child(pid : Int32, signal_number : Int32) -> Unit = 
 
 ///|
 /// Let the embedded JavaScript engine see SIGINT, so a script that never
-/// returns can still be stopped. Installed only while a script runs.
-#borrow(runtime)
-extern "C" fn mcpbox_js_watch(runtime : @quickjs.Runtime) -> Unit = "mcpbox_js_watch"
+/// returns can still be stopped. Installed only while a script runs. The flag
+/// is the same one handed to `Runtime::set_interrupt`; SIGINT sets it.
+#borrow(flag)
+extern "C" fn mcpbox_js_watch(flag : @quickjs.InterruptFlag) -> Unit = "mcpbox_js_watch"
 
 ///|
 /// Stop watching for SIGINT and restore the previous handler.
-#borrow(runtime)
-extern "C" fn mcpbox_js_unwatch(runtime : @quickjs.Runtime) -> Unit = "mcpbox_js_unwatch"
+extern "C" fn mcpbox_js_unwatch() -> Unit = "mcpbox_js_unwatch"
 
 ///|
 /// Whether SIGINT arrived while a script was running.

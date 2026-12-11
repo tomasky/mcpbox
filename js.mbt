@@ -417,14 +417,19 @@ async fn run_js_script(
   runtime.set_memory_limit(268435456UL)
   runtime.set_max_stack_size(1048576UL)
   let context = runtime.new_context()
-  // Ctrl-C has to reach the engine, or a script in a loop runs forever.
-  mcpbox_js_watch(runtime)
+  // Ctrl-C has to reach the engine, or a script in a loop runs forever. The
+  // flag is installed through the engine's public API, so this file never
+  // depends on the layout of the runtime handle; SIGINT sets the same flag.
+  let interrupt = @quickjs.InterruptFlag::new()
+  runtime.set_interrupt(interrupt)
+  mcpbox_js_watch(interrupt)
   let outcome = js_loop(
     context, runtime, script, sessions, tools_cache, unavailable, opts, prints,
   ) catch {
     error => Err(error_text(error))
   }
-  mcpbox_js_unwatch(runtime)
+  mcpbox_js_unwatch()
+  runtime.clear_interrupt()
   context.destroy()
   runtime.destroy()
   match outcome {

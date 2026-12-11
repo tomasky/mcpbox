@@ -916,12 +916,29 @@ fn code_ts_type(schema : Json) -> String {
 }
 
 ///|
-/// A property name as a TypeScript type-literal key. Always quoted: schema
-/// property names are arbitrary strings and need not be identifiers.
+/// A property name as a TypeScript type-literal key. Schema property names are
+/// arbitrary strings, so a name that is not a plain identifier is quoted.
 fn code_ts_property_name(name : String) -> String {
+  let chars = name.to_array()
+  let mut plain = chars.length() > 0
+  for i in 0..<chars.length() {
+    let c = chars[i]
+    let ok = (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '$'
+    if !ok || (i == 0 && c >= '0' && c <= '9') {
+      plain = false
+      break
+    }
+  }
+  if plain {
+    return name
+  }
   let out = StringBuilder()
   out.write_char('"')
-  for c in name.to_array() {
+  for c in chars {
     if c == '"' || c == '\\' {
       out.write_char('\\')
     }

@@ -73,43 +73,35 @@ void mcpbox_signal_child(int32_t pid, int32_t signal_number) {
  * Stopping a runaway JavaScript script.
  *
  * A QuickJS program that never returns cannot be stopped from MoonBit, but the
- * engine polls an interrupt handler while it runs bytecode. SIGINT sets a flag
- * that this handler reports, so Ctrl-C ends `while (true) {}` the way it ends
+ * engine polls an interrupt handler while it runs bytecode. `js.mbt` installs
+ * an `InterruptFlag` through the public `Runtime::set_interrupt` API; SIGINT
+ * sets that same flag here, so Ctrl-C ends `while (true) {}` the way it ends
  * any other program. The handler is installed only while a script runs.
  *
- * `moonbit_quickjs_runtime_t` (in justjavac/quickjs) is a single JSRuntime
- * pointer, so the handle arrives here as that pointer inside a one field
- * struct; QuickJS's own header is not on this package's include path.
+ * The flag handle is opaque: do not reach into the quickjs wrapper's layout
+ * (an earlier version read a `JSRuntime*` from it and crashed when the
+ * dependency inserted a `magic` field). Set it through the exported setter.
  */
-typedef struct {
-  void *runtime;
-} mcpbox_quickjs_runtime_t;
-
-/* Public QuickJS API, declared here to avoid including quickjs.h. */
-extern void JS_SetInterruptHandler(
-  void *rt,
-  int (*handler)(void *rt, void *opaque),
-  void *opaque
-);
+extern int32_t moonbit_quickjs_interrupt_flag_set(void *flag, int32_t value);
 
 static volatile sig_atomic_t mcpbox_interrupted = 0;
+static void *mcpbox_interrupt_flag = NULL;
 static struct sigaction mcpbox_previous_sigint;
 static int mcpbox_sigint_installed = 0;
 
 static void mcpbox_on_sigint(int signal_number) {
   (void)signal_number;
   mcpbox_interrupted = 1;
-}
-
-static int mcpbox_js_interrupt(void *rt, void *opaque) {
-  (void)rt;
-  (void)opaque;
-  return mcpbox_interrupted != 0;
+  /* The setter is a leaf store into the flag the engine already polls; no
+   * allocation, lock or callback runs here. */
+  if (mcpbox_interrupt_flag != NULL) {
+    (void)moonbit_quickjs_interrupt_flag_set(mcpbox_interrupt_flag, 1);
+  }
 }
 
 /* Watch for SIGINT and let the engine see it. Safe to call twice. */
 MOONBIT_FFI_EXPORT
-void mcpbox_js_watch(void *handle) {
+void mcpbox_js_watch(void *flag) {
   if (!mcpbox_sigint_installed) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
@@ -127,23 +119,13 @@ void mcpbox_js_watch(void *handle) {
   sigemptyset(&unblock);
   sigaddset(&unblock, SIGINT);
   (void)pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
-  if (handle != NULL) {
-    void *runtime = ((mcpbox_quickjs_runtime_t *)handle)->runtime;
-    if (runtime != NULL) {
-      JS_SetInterruptHandler(runtime, mcpbox_js_interrupt, NULL);
-    }
-  }
+  mcpbox_interrupt_flag = flag;
 }
 
 /* Stop listening and restore whatever handled SIGINT before us. */
 MOONBIT_FFI_EXPORT
-void mcpbox_js_unwatch(void *handle) {
-  if (handle != NULL) {
-    void *runtime = ((mcpbox_quickjs_runtime_t *)handle)->runtime;
-    if (runtime != NULL) {
-      JS_SetInterruptHandler(runtime, NULL, NULL);
-    }
-  }
+void mcpbox_js_unwatch(void) {
+  mcpbox_interrupt_flag = NULL;
   if (mcpbox_sigint_installed) {
     (void)sigaction(SIGINT, &mcpbox_previous_sigint, NULL);
     mcpbox_sigint_installed = 0;
