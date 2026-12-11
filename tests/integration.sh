@@ -113,6 +113,8 @@ cat >"$CONTEXT_CONFIG" <<'JSON'
   }
 }
 JSON
+# The script body is single-quoted on purpose: `$name` is the Code mode DSL.
+# shellcheck disable=SC2016
 DOC_OUTPUT="$(MCPBOX_CONFIG="$CONTEXT_CONFIG" "$BIN" code -e '
 found = context7.resolve-library-id query="react hooks" libraryName=react
 $found
@@ -171,6 +173,8 @@ cat >"$DAEMON_CONFIG" <<'JSON'
 }
 JSON
 # Code mode -b must start and use the daemon, for both the line DSL and JS.
+# `$r` is DSL syntax, not a shell expansion.
+# shellcheck disable=SC2016
 CODE_B_OUTPUT="$(XDG_RUNTIME_DIR="$DAEMON_DIR" MCPBOX_CONFIG="$DAEMON_CONFIG" \
   "$BIN" code -b -e 'r = echo.echo name=code-b count=2
 $r.name')"
