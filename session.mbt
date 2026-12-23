@@ -1277,15 +1277,42 @@ async fn answer_http_server_request(
 }
 
 ///|
+/// Index of the first `needle` among `chars`, or -1. Searching the char array
+/// keeps the result in the same coordinate as the other char indices around
+/// it: `String::find` counts UTF-16 code units, which drifts after an astral
+/// character.
+fn chars_find(chars : Array[Char], needle : String) -> Int32 {
+  let target = needle.to_array()
+  let n = target.length()
+  if n == 0 {
+    return 0
+  }
+  if chars.length() < n {
+    return -1
+  }
+  for i in 0..<=(chars.length() - n) {
+    let mut matches = true
+    for j in 0..<n {
+      if chars[i + j] != target[j] {
+        matches = false
+        break
+      }
+    }
+    if matches {
+      return i
+    }
+  }
+  -1
+}
+
+///|
 /// Split a URL into an origin the HTTP client accepts (`Client::Client`
 /// requires the path to be `/`) and the request path. `https://h:1/mcp`
 /// becomes `("https://h:1/", "/mcp")`.
 fn split_url(url : String) -> (String, String) {
-  let scheme_end = match url.find("://") {
-    Some(index) => index + 3
-    None => 0
-  }
   let chars = url.to_array()
+  let found = chars_find(chars, "://")
+  let scheme_end = if found >= 0 { found + 3 } else { 0 }
   let mut split = -1
   let mut i = scheme_end
   while i < chars.length() {
@@ -1307,11 +1334,11 @@ fn split_url(url : String) -> (String, String) {
     }
     i += 1
   }
-  let origin = url.exact_view(end=split).to_owned() + "/"
+  let origin = String::from_array(chars[0:split]) + "/"
   let path = if chars[split] == '/' {
-    url.exact_view(start=split, end~).to_owned()
+    String::from_array(chars[split:end])
   } else {
-    "/" + url.exact_view(start=split, end~).to_owned()
+    "/" + String::from_array(chars[split:end])
   }
   (origin, path)
 }
@@ -1321,11 +1348,9 @@ fn split_url(url : String) -> (String, String) {
 /// redirects on the same origin so session ids and configured headers never
 /// leak to a different host.
 fn url_origin(url : String) -> String {
-  let scheme_end = match url.find("://") {
-    Some(index) => index + 3
-    None => 0
-  }
   let chars = url.to_array()
+  let found = chars_find(chars, "://")
+  let scheme_end = if found >= 0 { found + 3 } else { 0 }
   let mut end = chars.length()
   let mut i = scheme_end
   while i < chars.length() {
@@ -1335,8 +1360,8 @@ fn url_origin(url : String) -> String {
     }
     i += 1
   }
-  let scheme = url.exact_view(end=scheme_end).to_owned()
-  let authority = url.exact_view(start=scheme_end, end~).to_owned()
+  let scheme = String::from_array(chars[0:scheme_end])
+  let authority = String::from_array(chars[scheme_end:end])
   let scheme = scheme.to_lower()
   let authority = authority.to_lower()
   // Fold the default port away so a redirect that makes `:443` explicit (or
@@ -1353,11 +1378,9 @@ fn url_origin(url : String) -> String {
 ///|
 /// The path part of a URL, without query or fragment.
 fn url_path(url : String) -> String {
-  let scheme_end = match url.find("://") {
-    Some(index) => index + 3
-    None => 0
-  }
   let chars = url.to_array()
+  let found = chars_find(chars, "://")
+  let scheme_end = if found >= 0 { found + 3 } else { 0 }
   let mut start = -1
   let mut i = scheme_end
   while i < chars.length() {
@@ -1382,7 +1405,7 @@ fn url_path(url : String) -> String {
     }
     i += 1
   }
-  url.exact_view(start~, end~).to_owned()
+  String::from_array(chars[start:end])
 }
 
 ///|
@@ -1398,7 +1421,7 @@ fn url_without_query(url : String) -> String {
     }
     i += 1
   }
-  url.exact_view(end~).to_owned()
+  String::from_array(chars[0:end])
 }
 
 ///|
@@ -1412,11 +1435,10 @@ fn resolve_redirect_url(base : String, location : String) -> String {
   }
   let origin = url_origin(base)
   if loc.has_prefix("//") {
-    let scheme_end = match base.find("://") {
-      Some(index) => index
-      None => 0
-    }
-    return base.exact_view(end=scheme_end).to_owned() + ":" + loc
+    let chars = base.to_array()
+    let found = chars_find(chars, "://")
+    let scheme_end = if found >= 0 { found } else { 0 }
+    return String::from_array(chars[0:scheme_end]) + ":" + loc
   }
   if loc.has_prefix("/") {
     return origin + loc

@@ -62,3 +62,10 @@ test "resolve_target keeps dotted server names addressable" {
   // An unknown server keeps the first-dot split for the error message.
   assert_eq(resolve_target("nope.tool.x", servers, false), ("nope", "tool.x"))
 }
+
+///|
+test "resolve_target keeps astral characters intact" {
+  let servers = [target_test_server("srv😀")]
+  assert_eq(resolve_target("srv😀.tool", servers, false), ("srv😀", "tool"))
+  assert_eq(resolve_target("srv😀.a.b", servers, false), ("srv😀", "a.b"))
+}

@@ -281,3 +281,12 @@ test "http request bodies are measured in utf-8 bytes" {
   // Content-Length has to agree with the bytes the HTTP client writes.
   assert_eq(@utf8.encode(body).length() > body.length(), true)
 }
+
+///|
+test "url helpers agree with astral characters in the path" {
+  let url = "https://h/mcp/😀/x?q=1#frag"
+  assert_eq(split_url(url), ("https://h/", "/mcp/😀/x?q=1"))
+  assert_eq(url_origin(url), "https://h")
+  assert_eq(url_path(url), "/mcp/😀/x")
+  assert_eq(url_without_query(url), "https://h/mcp/😀/x")
+}

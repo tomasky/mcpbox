@@ -442,8 +442,10 @@ fn resolve_target(
   let mut i = 0
   while i < chars.length() {
     if chars[i] == '.' {
-      let server_name = target[0:i].to_owned()
-      let tool_name = target[i + 1:].to_owned()
+      // `to_array` counts Unicode scalars while string slicing counts UTF-16
+      // code units, so rebuild both halves from the chars.
+      let server_name = String::from_array(chars[0:i])
+      let tool_name = String::from_array(chars[i + 1:])
       if server_name.length() > 0 &&
         tool_name.length() > 0 &&
         find_server(servers, server_name) is Some(_) {
