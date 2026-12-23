@@ -485,7 +485,7 @@ fn parse_server(
   source : String,
 ) -> Server raise McpError {
   guard json is Object(obj) else {
-    raise fail("\{source}: server '\{name}' must be an object")
+    raise fail("server '\{name}' must be an object")
   }
   let kind = match obj.get("transport") {
     Some(String(kind)) => Some(expand_env(kind))
@@ -509,7 +509,7 @@ fn parse_server(
           kind: Sse({ url, headers: json_string_map(obj, "headers"), }),
           note: json_string(obj, "description").unwrap_or(source),
         }
-      None => raise fail("\{source}: server '\{name}' is SSE but has no 'url'")
+      None => raise fail("server '\{name}' is SSE but has no 'url'")
     }
   }
   // `type`/`transport` disambiguates, but a definition with a `url` and no
@@ -526,7 +526,7 @@ fn parse_server(
           kind: Http({ url, headers: json_string_map(obj, "headers"), }),
           note: json_string(obj, "description").unwrap_or(source),
         }
-      None => raise fail("\{source}: server '\{name}' is HTTP but has no 'url'")
+      None => raise fail("server '\{name}' is HTTP but has no 'url'")
     }
   }
   match command {
@@ -545,9 +545,7 @@ fn parse_server(
         note: json_string(obj, "description").unwrap_or(source),
       }
     None =>
-      raise fail(
-        "\{source}: server '\{name}' needs a 'command' (stdio) or a 'url' (HTTP)",
-      )
+      raise fail("server '\{name}' needs a 'command' (stdio) or a 'url' (HTTP)")
   }
 }
 
@@ -561,7 +559,7 @@ pub fn servers_from_document(
   source : String,
 ) -> Array[Server] raise McpError {
   guard json is Object(root) else {
-    raise fail("\{source}: the config root must be a JSON object")
+    raise fail("the config root must be a JSON object")
   }
   match root.get(key) {
     None => []
@@ -573,7 +571,7 @@ pub fn servers_from_document(
       }
       out
     }
-    Some(_) => raise fail("\{source}: '\{key}' must be a JSON object")
+    Some(_) => raise fail("'\{key}' must be a JSON object")
   }
 }
 
