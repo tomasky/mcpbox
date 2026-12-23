@@ -45,6 +45,14 @@ priv struct CodeStep {
 }
 
 ///|
+/// Whether a character may start a variable name. A leading digit would make
+/// `US$5` look like a reference to a variable named `5`, which can never be
+/// bound (`is_code_name` rejects it), so only a letter or `_` opens a name.
+fn is_code_var_start(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+///|
 /// Whether a character may appear in a variable name. `-` is not one: a
 /// reference is usually embedded in text (`"$x-$y"`), so a dash after a name
 /// belongs to the text, not to the name.
@@ -74,6 +82,9 @@ fn scan_code_path(
 ) -> (String, Array[CodePath], Int32) raise McpError {
   let name = StringBuilder()
   let mut i = start + 1
+  if i >= chars.length() || !is_code_var_start(chars[i]) {
+    raise fail("'" + text + "' does not name a variable")
+  }
   while i < chars.length() && is_code_var_char(chars[i]) {
     name.write_char(chars[i])
     i += 1
@@ -210,7 +221,7 @@ fn is_code_whole_ref(text : String) -> Bool raise McpError {
     return false
   }
   let chars = text.to_array()
-  if !is_code_var_char(chars[1]) {
+  if !is_code_var_start(chars[1]) {
     return false
   }
   let (_, _, next) = scan_code_path(chars, 0, text)
@@ -234,10 +245,36 @@ fn interpolate_code_value(
       i += 2
     } else if chars[i] == '$' &&
       i + 1 < chars.length() &&
-      is_code_var_char(chars[i + 1]) {
+      is_code_var_start(chars[i + 1]) {
       let (name, paths, next) = scan_code_path(chars, i, text)
       out.write_string(render_code_value(resolve_code_path(vars, name, paths)))
       i = next
+    } else {
+      out.write_char(chars[i])
+      i += 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// A double-quoted value loses its enclosing quotes and the escapes the
+/// tokenizer kept so a quote inside it could not close the value. Only `\"` and
+/// `\\` are unescaped; everything else is sent as written, so a Windows path
+/// keeps its backslashes.
+fn strip_double_quotes(text : String) -> String {
+  if !text.contains("\\") {
+    return text
+  }
+  let chars = text.to_array()
+  let out = StringBuilder()
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '\\' &&
+      i + 1 < chars.length() &&
+      (chars[i + 1] == '"' || chars[i + 1] == '\\') {
+      out.write_char(chars[i + 1])
+      i += 2
     } else {
       out.write_char(chars[i])
       i += 1
@@ -251,9 +288,13 @@ fn interpolate_code_value(
 /// them. Quotes inside a value (a JSON argument, say) are left alone.
 fn strip_code_quotes(raw : String) -> String {
   if raw.length() >= 2 {
-    let quoted = (raw.has_prefix("\"") && raw.has_suffix("\"")) ||
-      (raw.has_prefix("'") && raw.has_suffix("'"))
-    if quoted {
+    let double_quoted = raw.has_prefix("\"") && raw.has_suffix("\"")
+    if double_quoted {
+      return strip_double_quotes(
+        raw.exact_view(start=1, end=raw.length() - 1).to_owned(),
+      )
+    }
+    if raw.has_prefix("'") && raw.has_suffix("'") {
       return raw.exact_view(start=1, end=raw.length() - 1).to_owned()
     }
   }
@@ -321,8 +362,11 @@ fn resolve_code_target(
   let mut i = 0
   while i < chars.length() {
     if chars[i] == '.' {
-      let server_name = target[0:i].to_owned()
-      let tool_name = target[i + 1:].to_owned()
+      // `to_array` counts Unicode scalars while string slicing counts UTF-16
+      // code units, so a name with an astral character would split in the
+      // wrong place. Rebuild the halves from the chars themselves.
+      let server_name = String::from_array(chars[0:i])
+      let tool_name = String::from_array(chars[i + 1:])
       if server_name.length() > 0 &&
         tool_name.length() > 0 &&
         known.contains(server_name) {
@@ -356,12 +400,15 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
   let mut has_content = false
   let mut previous : Char = '\u{0}'
   let mut raw_json = false
+  let mut raw_json_started = false
   let mut depth = 0
   while i < chars.length() {
     let c = chars[i]
     if in_quote {
       current.write_char(c)
-      if c == '\\' && i + 1 < chars.length() {
+      // Inside single quotes everything is literal, backslash included, so
+      // `'C:\'` ends at the closing quote rather than swallowing it.
+      if quote_char == '"' && c == '\\' && i + 1 < chars.length() {
         // An escaped quote belongs to the value and must not close it. Both
         // characters are kept so a JSON value still parses later, and brackets
         // after the escape cannot skew the depth count.
@@ -377,12 +424,21 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
       in_quote = true
       quote_char = c
       has_content = true
-    } else if (c == ' ' || c == '\t') && !(raw_json && depth > 0) {
-      if has_content {
+      if raw_json {
+        raw_json_started = true
+      }
+    } else if c == ' ' || c == '\t' {
+      if raw_json && !raw_json_started {
+        // `meta:= {"a": 1}` — the space between the marker and the value
+        // belongs to neither side, and must not end the token.
+      } else if raw_json && depth > 0 {
+        current.write_char(c)
+      } else if has_content {
         tokens.push(current.to_string())
         current.reset()
         has_content = false
         raw_json = false
+        raw_json_started = false
         depth = 0
       }
     } else {
@@ -390,10 +446,14 @@ fn code_tokens(line : String) -> Array[String] raise McpError {
       has_content = true
       if c == '=' && previous == ':' {
         raw_json = true
-      } else if raw_json && (c == '{' || c == '[') {
-        depth += 1
-      } else if raw_json && (c == '}' || c == ']') && depth > 0 {
-        depth -= 1
+        raw_json_started = false
+      } else if raw_json {
+        raw_json_started = true
+        if c == '{' || c == '[' {
+          depth += 1
+        } else if (c == '}' || c == ']') && depth > 0 {
+          depth -= 1
+        }
       }
     }
     previous = c
@@ -550,14 +610,20 @@ fn code_result_value(result : CallResult) -> Json {
           _ => blocks.push(content_to_json(block))
         }
       }
-      if texts.length() == 1 {
+      if blocks.length() > 0 {
+        // Something other than text is in the result (an image, a resource).
+        // Returning only the text would drop it, so hand back every block.
+        let all : Array[Json] = []
+        for block in result.content {
+          all.push(content_to_json(block))
+        }
+        Json::array(all)
+      } else if texts.length() == 1 {
         @json.parse(texts[0]) catch {
           _ => Json::string(texts[0])
         }
       } else if texts.length() > 1 {
         Json::string(texts.join("\n"))
-      } else if blocks.length() > 0 {
-        Json::array(blocks)
       } else {
         Json::null()
       }
@@ -1000,6 +1066,10 @@ fn code_ts_quoted(text : String) -> String {
       out.write_string("\\r")
     } else if c == '\t' {
       out.write_string("\\t")
+    } else if c == '\u{2028}' {
+      out.write_string("\\u2028")
+    } else if c == '\u{2029}' {
+      out.write_string("\\u2029")
     } else if c.to_int() < 0x20 || c.to_int() == 0x7F {
       // Drop other control characters: names do not need them and a raw one
       // would end the generated line.
@@ -1022,7 +1092,10 @@ fn code_ts_doc_line(line : String) -> String {
     if chars[i] == '*' && i + 1 < chars.length() && chars[i + 1] == '/' {
       out.write_string("*\\/")
       i += 2
-    } else if chars[i] == '\n' || chars[i] == '\r' {
+    } else if chars[i] == '\n' ||
+      chars[i] == '\r' ||
+      chars[i] == '\u{2028}' ||
+      chars[i] == '\u{2029}' {
       out.write_char(' ')
       i += 1
     } else if chars[i].to_int() < 0x20 && chars[i] != '\t' {
@@ -1040,7 +1113,7 @@ fn code_ts_doc_line(line : String) -> String {
 fn code_ts_comment(text : String) -> String {
   let out = StringBuilder()
   for c in text.to_array() {
-    if c == '\n' || c == '\r' {
+    if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
       out.write_char(' ')
     } else if c.to_int() < 0x20 && c != '\t' {
       continue
@@ -1389,7 +1462,7 @@ fn code_help_text() -> String {
     "  Unwrapping: structuredContent, else one JSON text block, else text,\n",
   )
   out.write_string(
-    "  else the non-text blocks (images, resources) as a JSON array.\n",
+    "  else, when images or resources are present, all blocks as a JSON array.\n",
   )
   out.write_string("\n")
   out.write_string("JavaScript mode (--js):\n")

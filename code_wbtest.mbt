@@ -354,3 +354,90 @@ test "resolve_code_target rejects a target without a usable split" {
     "line 1: 'srv' must be <server>.<tool>",
   )
 }
+
+///|
+test "a dollar followed by a digit is text, not a variable reference" {
+  let vars = code_test_vars()
+  assert_eq(interpolate_code_value(vars, "US$5"), "US$5")
+  assert_false(is_code_whole_ref("$5"))
+  // A real reference still resolves, and a plain `$` stays literal.
+  vars["n"] = Json::number(2.0, repr="2")
+  assert_eq(interpolate_code_value(vars, "$n$n"), "22")
+}
+
+///|
+test "raw JSON may follow the := marker after a space" {
+  let step = parse_code_script("r = s.t meta:= {\"a\": 1} tags:= [1, 2]")
+  match step[0].kind {
+    Call(_, _, _, pairs) => {
+      assert_eq(pairs.length(), 2)
+      assert_eq(pairs[0], "meta:={\"a\": 1}")
+      assert_eq(pairs[1], "tags:=[1, 2]")
+    }
+    Show(_) | For(_, _) | End => assert_true(false)
+  }
+}
+
+///|
+test "quoted values follow shell quoting for backslashes" {
+  // Single quotes are literal, so a trailing backslash cannot escape the
+  // closing quote.
+  let tokens = code_tokens("name='C:\\' other=1")
+  assert_eq(tokens, ["name='C:\\'", "other=1"])
+  assert_eq(strip_code_quotes("'C:\\'"), "C:\\")
+  // Inside double quotes an escaped quote is unescaped, the way a shell does.
+  let tokens = code_tokens("name=\"say \\\"hi\\\"\" other=1")
+  assert_eq(tokens.length(), 2)
+  assert_eq(
+    strip_code_quotes(tokens[0].exact_view(start=5).to_owned()),
+    "say \"hi\"",
+  )
+  // A JSON value keeps its escapes for the parser.
+  assert_eq(strip_code_quotes("\"a\\nb\""), "a\\nb")
+}
+
+///|
+test "resolve_code_target slices by characters, not UTF-16 code units" {
+  assert_eq(
+    resolve_code_target("a😀.b.tool", ["a😀.b"]),
+    ("a😀.b", "tool"),
+  )
+  assert_eq(resolve_code_target("a😀.b", []), ("a😀", "b"))
+}
+
+///|
+test "generated API neutralises line separators in server text" {
+  let tool = parse_tool(
+    @json.parse(
+      "{\"name\":\"t\",\"description\":\"one\\u2028declare stolen: true\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"description\":\"two\\u2029x\"}}}}",
+    ),
+  )
+  let server : Server = {
+    name: "s\u{2028}t",
+    kind: Stdio({ command: "x", args: [], env: Map([]), cwd: "", }),
+    note: "",
+  }
+  let report : ServerReport = {
+    server,
+    info: None,
+    tools: [tool],
+    error: None,
+  }
+  let api = render_code_api([report])
+  assert_false(api.contains("\u{2028}"))
+  assert_false(api.contains("\u{2029}"))
+  assert_true(api.contains("\\u2028"))
+}
+
+///|
+test "code result keeps non-text blocks alongside text" {
+  let mixed : CallResult = {
+    content: [Text("look"), Image("image/png", "AAA=")],
+    is_error: false,
+    structured: None,
+  }
+  let value = code_result_value(mixed)
+  assert_true(value is Array(_))
+  assert_true(value.stringify().contains("\"type\":\"text\""))
+  assert_true(value.stringify().contains("\"type\":\"image\""))
+}
