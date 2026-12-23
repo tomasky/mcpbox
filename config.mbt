@@ -49,7 +49,20 @@ fn expand_home(path : String) -> String {
 /// resolved: surrounding whitespace is ignorable and a quoted `~/...` expands
 /// to the home directory.
 fn resolve_config_path(path : String) -> String {
-  expand_home(path.trim().to_owned())
+  let trimmed = path.trim().to_owned()
+  // A quoted value reaches us verbatim when it was exported in a shell
+  // (`MCPBOX_CONFIG='"~/mcp.json"'`); strip one matching pair the way the
+  // shell would have before expanding `~`.
+  let unquoted = if trimmed.length() >= 2 &&
+    (
+      (trimmed.has_prefix("\"") && trimmed.has_suffix("\"")) ||
+      (trimmed.has_prefix("'") && trimmed.has_suffix("'"))
+    ) {
+    trimmed.exact_view(start=1, end=trimmed.length() - 1).to_owned()
+  } else {
+    trimmed
+  }
+  expand_home(unquoted)
 }
 
 ///|

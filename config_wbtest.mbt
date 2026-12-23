@@ -226,6 +226,15 @@ test "resolve_config_path trims and expands an explicit path" {
     "/tmp/mcpbox-home-test/custom.json",
   )
   assert_eq(resolve_config_path("  ./local.json "), "./local.json")
+  // A quoted path exported through the environment expands like a bare one.
+  assert_eq(
+    resolve_config_path("\"~/quoted.json\""),
+    "/tmp/mcpbox-home-test/quoted.json",
+  )
+  assert_eq(
+    resolve_config_path("'~/single.json'"),
+    "/tmp/mcpbox-home-test/single.json",
+  )
   @env.unset_env_var("HOME")
 }
 
