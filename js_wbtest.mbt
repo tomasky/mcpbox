@@ -171,3 +171,15 @@ async test "throwing a string reports the string" {
   let message = js_error_text("throw 'boom';")
   assert_eq(message, "boom")
 }
+
+///|
+async test "throwing an empty string still fails the script" {
+  let message = js_error_text("throw '';")
+  assert_eq(message, "the script failed")
+}
+
+///|
+async test "throwing a non-string primitive reports its value" {
+  assert_eq(js_error_text("throw 42;"), "42")
+  assert_eq(js_error_text("throw false;"), "false")
+}

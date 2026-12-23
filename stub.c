@@ -102,6 +102,9 @@ static void mcpbox_on_sigint(int signal_number) {
 /* Watch for SIGINT and let the engine see it. Safe to call twice. */
 MOONBIT_FFI_EXPORT
 void mcpbox_js_watch(void *flag) {
+  /* A new run starts un-interrupted: the previous run's state would otherwise
+   * end this one before it begins. */
+  mcpbox_interrupted = 0;
   if (!mcpbox_sigint_installed) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));

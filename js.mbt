@@ -30,6 +30,7 @@ let js_prelude : String =
   #|var __id = 0;
   #|var __in = null;
   #|var __err = null;
+  #|var __failed = false;
   #|var __done = false;
   #|var __result = null;
   #|function __fmt(v) {
@@ -74,6 +75,7 @@ let js_prelude : String =
   #|function __describe(e) {
   #|  if (typeof e === "string") return e;
   #|  if (e === null || e === undefined) return String(e);
+  #|  if (typeof e !== "object") return String(e);
   #|  var head = (e.name || "Error") + (e.message ? ": " + e.message : "");
   #|  var stack = e.stack || "";
   #|  if (stack.indexOf(head) === 0) stack = stack.slice(head.length);
@@ -337,9 +339,13 @@ async fn js_loop(
 ) -> Result[Json, String] {
   // The script sits on its own line inside the wrapper, or a trailing `//`
   // comment would comment out the closing braces.
+  // `__failed` is separate from `__err` on purpose: a script that does
+  // `throw ""` has failed even though the message is empty.
   let wrapper = "(async function(){ try { __result = await (async function(){" +
     script +
-    "\n})(); } catch (e) { __err = __describe(e); } __done = true; })()"
+    "\n})(); } catch (e) { __failed = true; try { __err = __describe(e); }" +
+    " catch (_) { __err = \"the script threw a value that cannot be described\"; } }" +
+    " __done = true; })()"
   js_eval(context, js_prelude, "mcpbox:prelude") catch {
     error => return Err(error_text(error))
   }
@@ -402,13 +408,16 @@ async fn js_loop(
       error => return Err(error_text(error))
     }
   }
-  let failure = js_text(
-    context, "__err === null ? \"\" : __err", "mcpbox:error",
-  ) catch {
+  let failed = js_text(context, "__failed ? \"1\" : \"\"", "mcpbox:failed") catch {
     error => return Err(error_text(error))
   }
-  if failure.length() > 0 {
-    return Err(failure)
+  if failed.length() > 0 {
+    let failure = js_text(
+      context, "__err === null ? \"\" : String(__err)", "mcpbox:error",
+    ) catch {
+      error => return Err(error_text(error))
+    }
+    return Err(if failure.length() > 0 { failure } else { "the script failed" })
   }
   let done = js_text(context, "__done ? \"1\" : \"\"", "mcpbox:done") catch {
     error => return Err(error_text(error))
