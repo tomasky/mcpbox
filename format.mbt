@@ -96,6 +96,133 @@ pub fn render_tool_signature(tool : Tool) -> String {
 }
 
 ///|
+/// Whether a word can be pasted into a shell without quoting. Everything the
+/// shell would treat specially (`{`, `"`, `$`, spaces) has to be quoted, or the
+/// example is not actually runnable.
+fn shell_safe_arg(text : String) -> Bool {
+  if text.length() == 0 {
+    return false
+  }
+  for c in text.to_array() {
+    match c {
+      'a'..<='z'
+      | 'A'..<='Z'
+      | '0'..<='9'
+      | '_'
+      | '-'
+      | '.'
+      | '/'
+      | ':'
+      | '@'
+      | '%'
+      | '+'
+      | ','
+      | '=' => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+///|
+/// Quote a word for a POSIX shell when it cannot be pasted bare.
+fn shell_quote_arg(text : String) -> String {
+  if shell_safe_arg(text) {
+    text
+  } else {
+    "'" + text.replace(old="'", new="'\\''") + "'"
+  }
+}
+
+///|
+/// A sample value for a required parameter.
+///
+/// The schema usually has an opinion (`enum`, `examples`, `default`) and that
+/// wins; otherwise the type decides, and the parameter name breaks ties
+/// between strings so ids and urls look like what they are.
+fn example_value(schema : Json, name : String) -> Json {
+  let obj = match schema {
+    Object(obj) => obj
+    _ => Map([])
+  }
+  match obj.get("enum") {
+    Some(Array(items)) => if items.length() > 0 { return items[0] }
+    _ => ()
+  }
+  match obj.get("examples") {
+    Some(Array(items)) => if items.length() > 0 { return items[0] }
+    _ => ()
+  }
+  match obj.get("default") {
+    Some(value) => return value
+    None => ()
+  }
+  match schema_type(schema) {
+    "boolean" => Json::boolean(true)
+    "integer" | "number" => Json::number(1.0, repr="1")
+    "array" => {
+      let item_type = match obj.get("items") {
+        Some(items) => schema_type(items)
+        None => "string"
+      }
+      let sample = match item_type {
+        "boolean" => Json::boolean(true)
+        "integer" | "number" => Json::number(1.0, repr="1")
+        "object" => Json::object({ "key": Json::string("value") })
+        _ => Json::string("value1")
+      }
+      Json::array([sample])
+    }
+    "object" => Json::object({ "key": Json::string("value") })
+    _ => {
+      let lower = name.to_lower()
+      if lower.contains("id") {
+        Json::string("example-id")
+      } else if lower.contains("url") {
+        Json::string("https://example.com")
+      } else {
+        Json::string("value")
+      }
+    }
+  }
+}
+
+///|
+/// One runnable example for a tool: `mcpbox call server.tool key=value`.
+///
+/// Only required parameters take part. Optional ones would bury the point, and
+/// a command that is too long to read is worse than no example at all.
+pub fn render_tool_example(
+  server_name : String,
+  tool : Tool,
+  flags~ : String = "",
+) -> String {
+  let properties = schema_properties(tool.input_schema)
+  let required = required_names(tool.input_schema)
+  let parts : Array[String] = []
+  for name in required {
+    let schema = properties.get(name).unwrap_or(Json::null())
+    match example_value(schema, name) {
+      String(text) => parts.push(name + "=" + shell_quote_arg(text))
+      // Anything else is written in the `:=` JSON form, which keeps its
+      // expression verbatim instead of depending on coercion.
+      value => parts.push(shell_quote_arg(name + ":=" + value.stringify()))
+    }
+  }
+  let command = "mcpbox call \{server_name}.\{tool.name}"
+  let with_flags = if flags.length() > 0 {
+    command + " " + flags
+  } else {
+    command
+  }
+  if parts.length() == 0 {
+    with_flags
+  } else {
+    with_flags + " " + parts.join(" ")
+  }
+}
+
+///|
 /// Target width of a tool doc comment, including indentation and markers.
 /// An unbroken word may exceed this width.
 const DOC_WIDTH : Int32 = 80

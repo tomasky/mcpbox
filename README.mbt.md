@@ -68,8 +68,9 @@ mcpbox call adhoc.echo --stdio "python3 echo_server.py" name=hi count=5
   starting any of them. `mcpbox list --all` starts them in parallel and shows
   their tools.
 - **Documented discovery.** `mcpbox list <server>` and `mcpbox list --all` show
-  tool descriptions and parameter docs, including choices and defaults. Use
-  `--no-docs` for bare signatures.
+  tool descriptions and parameter docs, including choices and defaults, plus a
+  runnable `Examples:` command per tool built from the schema. Use `--no-docs`
+  for bare signatures.
 - **Optional keep-alive.** `-b` keeps initialized sessions in a background
   process, avoiding repeated stdio server startup.
 - **Code mode.** Compose several tool calls in one short line script, or in

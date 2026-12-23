@@ -173,6 +173,11 @@ pub fn build_arguments(
 }
 
 ///|
+/// How many example commands `list` prints per server. Long servers would
+/// otherwise repeat every tool they already listed above.
+const LIST_EXAMPLE_LIMIT : Int32 = 5
+
+///|
 /// The JSON view of a server's `initialize` result.
 pub fn server_info_to_json(info : ServerInfo) -> Json {
   let fields : Map[String, Json] = {
@@ -221,6 +226,24 @@ fn render_reports_json(reports : Array[ServerReport]) -> String {
     servers.push(Json::object(fields))
   }
   Json::object({ "servers": Json::array(servers) }).stringify(indent=2)
+}
+
+///|
+/// The transport flags an ad-hoc server needs to be reached again. Without
+/// them the printed example names `adhoc`, which no config file defines.
+fn adhoc_call_flags(opts : Options) -> String {
+  match opts.http_url {
+    Some(url) => return "--http-url " + shell_quote_arg(url)
+    None => ()
+  }
+  match opts.sse_url {
+    Some(url) => return "--sse-url " + shell_quote_arg(url)
+    None => ()
+  }
+  match opts.stdio {
+    Some(command) => "--stdio " + shell_quote_arg(command)
+    None => ""
+  }
 }
 
 ///|
@@ -279,6 +302,30 @@ fn render_reports_text(reports : Array[ServerReport], opts : Options) -> String 
               }
             }
             out.write_string("  " + render_tool_signature(tool) + "\n")
+          }
+          let flags = adhoc_call_flags(opts)
+          let examples : Array[String] = []
+          for tool in report.tools {
+            let example = render_tool_example(report.server.name, tool, flags~)
+            if !examples.contains(example) {
+              examples.push(example)
+            }
+          }
+          if examples.length() > 0 {
+            out.write_string("\n  Examples:\n")
+            let shown = if examples.length() > LIST_EXAMPLE_LIMIT {
+              LIST_EXAMPLE_LIMIT
+            } else {
+              examples.length()
+            }
+            for i in 0..<shown {
+              out.write_string("    " + examples[i] + "\n")
+            }
+            if examples.length() > shown {
+              out.write_string(
+                "    \u{2026} and \{examples.length() - shown} more\n",
+              )
+            }
           }
         }
     }

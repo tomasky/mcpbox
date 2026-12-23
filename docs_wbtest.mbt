@@ -94,3 +94,33 @@ test "doc wrapping normalizes whitespace and keeps continuation words" {
     "  Instructions: first second",
   ])
 }
+
+///|
+test "list prints an Examples block with a runnable call per tool" {
+  let server : Server = {
+    name: "ct7",
+    kind: Http({ url: "https://example.com/mcp", headers: Map([]), }),
+    note: "",
+  }
+  let report : ServerReport = {
+    server,
+    info: Some({
+      name: "Context7",
+      version: "1",
+      protocol_version: "",
+      instructions: "",
+    }),
+    tools: [documented_tool()],
+    error: None,
+  }
+  let text = render_reports_text([report], parse_options([]))
+  assert_true(
+    text.contains("  Examples:\n    mcpbox call ct7.query-docs query=value\n"),
+  )
+  // The block is a command hint, not documentation, so --no-docs keeps it.
+  let bare = render_reports_text([report], parse_options(["--no-docs"]))
+  assert_true(bare.contains("mcpbox call ct7.query-docs query=value"))
+  // --brief prints one line per server and nothing else.
+  let brief = render_reports_text([report], parse_options(["--brief"]))
+  assert_false(brief.contains("Examples:"))
+}

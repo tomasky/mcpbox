@@ -57,6 +57,8 @@ pub fn render_params(@json.Json) -> String
 
 pub fn render_tool_doc(Tool, String) -> Array[String]
 
+pub fn render_tool_example(String, Tool, flags? : String) -> String
+
 pub fn render_tool_signature(Tool) -> String
 
 pub fn rpc_error_response(@json.Json, Int32, String) -> @json.Json

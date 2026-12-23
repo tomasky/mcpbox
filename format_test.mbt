@@ -240,3 +240,52 @@ test "transport_target redacts URL credentials, query values and fragments" {
   }
   assert_eq(@mcpbox.transport_target(plain), "http://127.0.0.1:8080/sse")
 }
+
+///|
+test "list example fills required parameters from the schema" {
+  let tool = @mcpbox.parse_tool(
+    @json.parse(
+      "{\"name\":\"get_36kr_trending\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"hot\",\"new\"]},\"kind\":{\"type\":\"string\"}}}}",
+    ),
+  )
+  assert_eq(
+    @mcpbox.render_tool_example("hot", tool),
+    "mcpbox call hot.get_36kr_trending type=hot",
+  )
+}
+
+///|
+test "list example omits optional parameters" {
+  let tool = @mcpbox.parse_tool(
+    @json.parse(
+      "{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verbose\":{\"type\":\"boolean\"}}}}",
+    ),
+  )
+  assert_eq(@mcpbox.render_tool_example("s", tool), "mcpbox call s.ping")
+}
+
+///|
+test "list example quotes values the shell would expand" {
+  let tool = @mcpbox.parse_tool(
+    @json.parse(
+      "{\"name\":\"query\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"filter\",\"limit\"],\"properties\":{\"filter\":{\"type\":\"object\"},\"limit\":{\"type\":\"integer\"}}}}",
+    ),
+  )
+  assert_eq(
+    @mcpbox.render_tool_example("s", tool),
+    "mcpbox call s.query 'filter:={\"key\":\"value\"}' limit:=1",
+  )
+}
+
+///|
+test "list example derives string samples from the parameter name" {
+  let tool = @mcpbox.parse_tool(
+    @json.parse(
+      "{\"name\":\"fetch\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"url\",\"doc_id\"],\"properties\":{\"url\":{\"type\":\"string\"},\"doc_id\":{\"type\":\"string\"}}}}",
+    ),
+  )
+  assert_eq(
+    @mcpbox.render_tool_example("s", tool),
+    "mcpbox call s.fetch url=https://example.com doc_id=example-id",
+  )
+}
