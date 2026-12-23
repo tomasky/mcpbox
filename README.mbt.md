@@ -263,6 +263,11 @@ Server stderr is appended to `daemon.log` there; the next start rotates it to
 `daemon.log.1` once it exceeds 1 MiB. Treat
 this log as potentially
 sensitive. The daemon runs until `stop all`; `stop <server>` leaves it available.
+
+A warm session that sits unused is retired after four hours, so an idle daemon
+does not hold child processes (and their memory) forever. Set
+`MCPBOX_IDLE_TIMEOUT` to a number of seconds to change that, or to `0` to keep
+sessions until `stop all`. An in-flight call is never interrupted.
 Shutdown closes stdin, then sends TERM/KILL if a stdio child ignores EOF.
 Background mode currently requires POSIX (Linux/macOS).
 

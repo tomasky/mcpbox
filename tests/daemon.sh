@@ -82,4 +82,20 @@ for _ in range(100):
     time.sleep(.05)
 assert not os.path.exists(endpoint), 'daemon endpoint survived stop all'
 PY
+# A kept-alive session that goes unused is retired, so its child process does
+# not linger for the life of the daemon. MCPBOX_IDLE_TIMEOUT is in seconds.
+MCPBOX_IDLE_TIMEOUT=1 "$bin" list fixture -b --quiet >/dev/null
+before=$(wc -l <"$work/starts.jsonl" | tr -d ' ')
+for _ in $(seq 1 80); do
+  if grep -q 'retired' "$XDG_RUNTIME_DIR/mcpbox/daemon.log" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+grep -q 'retired' "$XDG_RUNTIME_DIR/mcpbox/daemon.log"
+MCPBOX_IDLE_TIMEOUT=1 "$bin" list fixture --quiet >/dev/null
+after=$(wc -l <"$work/starts.jsonl" | tr -d ' ')
+test "$after" -gt "$before"
+"$bin" stop all --quiet >/dev/null 2>&1 || true
+
 echo 'daemon lifecycle checks passed'

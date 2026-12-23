@@ -88,3 +88,26 @@ test "daemon locator rejects invalid ports" {
   }
   assert_eq(daemon_port(Json::object({ "port": Json::string("12345") })), 12345)
 }
+
+///|
+test "idle timeout defaults to four hours and honours the environment" {
+  assert_eq(idle_timeout_from_env_value(None), 14400000L)
+  assert_eq(idle_timeout_from_env_value(Some("30")), 30000L)
+  // 0 disables retirement; a negative or garbled value falls back to the
+  // default rather than keeping servers forever.
+  assert_eq(idle_timeout_from_env_value(Some("0")), 0L)
+  assert_eq(idle_timeout_from_env_value(Some("-5")), 14400000L)
+  assert_eq(idle_timeout_from_env_value(Some("soon")), 14400000L)
+}
+
+///|
+test "idle keys are the sessions unused for at least the timeout" {
+  let last_used : Map[String, Int64] = Map([
+    ("fresh", 9000L),
+    ("edge", 5000L),
+    ("stale", 1000L),
+  ])
+  let stale = idle_keys_at(last_used, 5000L, 10000L)
+  stale.sort()
+  assert_eq(stale, ["edge", "stale"])
+}

@@ -12,6 +12,7 @@ priv struct DaemonEntry {
   name : String
   fingerprint : String
   live : LiveSession
+  mut last_used : Int64
 }
 
 ///|
@@ -427,6 +428,118 @@ fn daemon_strings(value : Json) -> Array[String] raise McpError {
 }
 
 ///|
+/// How long a kept-alive session may sit unused before it is retired. Four
+/// hours is upstream mcporter's default; `MCPBOX_IDLE_TIMEOUT` (seconds, 0
+/// disables retirement) overrides it.
+const DAEMON_IDLE_TIMEOUT_MS : Int64 = 14400000L
+
+///|
+fn idle_timeout_from_env_value(text : String?) -> Int64 {
+  match text {
+    None => DAEMON_IDLE_TIMEOUT_MS
+    Some(text) => {
+      let seconds = @string.parse_int(text.trim().to_owned()) catch {
+        _ => return DAEMON_IDLE_TIMEOUT_MS
+      }
+      // A negative value is a typo, not a request to keep sessions forever;
+      // only an explicit 0 disables retirement.
+      if seconds < 0 {
+        DAEMON_IDLE_TIMEOUT_MS
+      } else {
+        seconds.to_int64() * 1000L
+      }
+    }
+  }
+}
+
+///|
+fn daemon_idle_timeout_ms() -> Int64 {
+  idle_timeout_from_env_value(@env.get_env_var("MCPBOX_IDLE_TIMEOUT"))
+}
+
+///|
+/// Which entries have been unused for at least `idle_ms`. Separate from
+/// closing them so the decision can be tested without a live session.
+fn idle_keys_at(
+  last_used : Map[String, Int64],
+  idle_ms : Int64,
+  now : Int64,
+) -> Array[String] {
+  let out : Array[String] = []
+  for key, used in last_used {
+    if now - used >= idle_ms {
+      out.push(key)
+    }
+  }
+  out
+}
+
+///|
+fn daemon_idle_keys(
+  sessions : Map[String, DaemonEntry],
+  idle_ms : Int64,
+  now : Int64,
+) -> Array[String] {
+  let last_used : Map[String, Int64] = Map([])
+  for key, entry in sessions {
+    last_used[key] = entry.last_used
+  }
+  idle_keys_at(last_used, idle_ms, now)
+}
+
+///|
+/// Close sessions that have gone quiet. The caller holds the execute lock, so
+/// no call can be in flight while this runs.
+async fn daemon_retire_idle(
+  sessions : Map[String, DaemonEntry],
+  idle_ms : Int64,
+  now : Int64,
+) -> Int32 {
+  let stale = daemon_idle_keys(sessions, idle_ms, now)
+  for key in stale {
+    match sessions.get(key) {
+      Some(entry) => {
+        sessions.remove(key)
+        entry.live.close()
+      }
+      None => ()
+    }
+  }
+  stale.length()
+}
+
+///|
+/// Sweep idle sessions on a timer. Runs for the life of the daemon; each pass
+/// takes the execute lock, so an in-flight call is never interrupted.
+async fn daemon_idle_sweeper(
+  sessions : Map[String, DaemonEntry],
+  execute_lock : @async.Mutex,
+  idle_ms : Int64,
+) -> Unit {
+  // Check often enough that a retired session is not far past its deadline,
+  // but never more than once a minute.
+  let quarter = idle_ms / 4
+  let interval = if quarter < 1000L {
+    1000
+  } else if quarter > 60000L {
+    60000
+  } else {
+    quarter.to_int()
+  }
+  for ;; {
+    @async.sleep(interval)
+    execute_lock.acquire()
+    let retired = daemon_retire_idle(sessions, idle_ms, @async.now()) catch {
+      _ => 0
+    }
+    execute_lock.release()
+    if retired > 0 {
+      write_stderr("mcpbox-daemon: retired \{retired} idle session(s)\n")
+    }
+  }
+}
+
+///|
 async fn daemon_request(
   locator : DaemonLocator,
   request : Json,
@@ -513,9 +626,18 @@ async fn daemon_execute(
     Some(entry) => entry.live
     None => {
       let live = open_live_session(server, timeout, inherit_env=false)
-      sessions[key] = { name: server.name, fingerprint, live, }
+      sessions[key] = {
+        name: server.name,
+        fingerprint,
+        live,
+        last_used: @async.now(),
+      }
       live
     }
+  }
+  match sessions.get(key) {
+    Some(entry) => entry.last_used = @async.now()
+    None => ()
   }
   let session = live.session()
   // Only a transport failure invalidates the warm session. A missing tool name
@@ -755,14 +877,22 @@ async fn daemon_main() -> Unit raise Error {
   @fs.rename(endpoint + ".tmp", endpoint, replace=true)
   let sessions : Map[String, DaemonEntry] = Map([])
   let execute_lock = @async.Mutex::Mutex()
-  listener.run_forever(
-    (conn, _) => {
-      handle_daemon_connection(
-        conn, token, sessions, execute_lock, listener, endpoint,
-      )
-    },
-    max_connections=DAEMON_MAX_CONNECTIONS,
-  )
+  let idle_ms = daemon_idle_timeout_ms()
+  @async.with_task_group(group => {
+    if idle_ms > 0L {
+      group.spawn_bg(no_wait=true, () => {
+        daemon_idle_sweeper(sessions, execute_lock, idle_ms)
+      })
+    }
+    listener.run_forever(
+      (conn, _) => {
+        handle_daemon_connection(
+          conn, token, sessions, execute_lock, listener, endpoint,
+        )
+      },
+      max_connections=DAEMON_MAX_CONNECTIONS,
+    )
+  })
   for _, entry in sessions {
     entry.live.close()
   }
